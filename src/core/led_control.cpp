@@ -79,6 +79,11 @@ uint32_t alterOneColorChannel(uint32_t color, uint16_t newR, uint16_t newG, uint
 }
 
 TaskHandle_t ledEffectTaskHandle = NULL;
+// The effect task is stopped cooperatively: deleting it from outside while it is inside
+// FastLED.show() can leave the RMT transmission/semaphore of the driver half-way, and the next
+// setLedColor()/show() from the UI then stalls. It exits at its next frame instead.
+static volatile bool ledEffectStopRequested = false;
+static volatile bool ledEffectTaskRunning = false;
 
 void ledEffectTask(void *pvParameters) {
     short hueStep = 360 / LED_COUNT;
@@ -86,7 +91,7 @@ void ledEffectTask(void *pvParameters) {
     int currentLED = 0;
     int frame = 0;
     uint64_t start_time = esp_timer_get_time() / 1000;
-    while (1) {
+    while (!ledEffectStopRequested) {
         CRGB baseColor = isPreviewLed ? previewLedColor : bruceConfig.ledColor;
         int ledEffect = isPreviewLed ? previewLedEffect : bruceConfig.ledEffect;
         int ledEffectSpeed = isPreviewLed ? previewLedEffectSpeed : bruceConfig.ledEffectSpeed;
@@ -289,6 +294,8 @@ void ledEffectTask(void *pvParameters) {
         FastLED.show();
         vTaskDelay(pdMS_TO_TICKS(50));
     }
+    ledEffectTaskRunning = false;
+    vTaskDelete(NULL);
 }
 
 void beginLed() {
@@ -735,13 +742,27 @@ void ledSetup() {
 
 void ledEffects(bool enable) {
     if (enable) {
-        if (ledEffectTaskHandle == NULL) {
-            xTaskCreate(ledEffectTask, "LedEffect", 2048, NULL, 1, &ledEffectTaskHandle);
+        // A task that missed the stop deadline but has exited since then
+        if (ledEffectTaskHandle != NULL && !ledEffectTaskRunning) ledEffectTaskHandle = NULL;
+        if (ledEffectTaskHandle != NULL) {
+            ledEffectStopRequested = false; // still alive (was being stopped): just keep it running
+        } else {
+            ledEffectStopRequested = false;
+            ledEffectTaskRunning = true;
+            if (xTaskCreate(ledEffectTask, "LedEffect", 2048, NULL, 1, &ledEffectTaskHandle) != pdPASS) {
+                ledEffectTaskHandle = NULL;
+                ledEffectTaskRunning = false;
+            }
         }
     } else {
         if (ledEffectTaskHandle != NULL) {
-            vTaskDelete(ledEffectTaskHandle);
-            ledEffectTaskHandle = NULL;
+            ledEffectStopRequested = true;
+            // One frame is 50ms; wait a few for the task to leave FastLED.show() and exit.
+            const unsigned long start = millis();
+            while (ledEffectTaskRunning && millis() - start < 500) vTaskDelay(pdMS_TO_TICKS(5));
+            // Keep the handle while the task is still alive so a re-enable can't start a second one
+            if (ledEffectTaskRunning) Serial.println("[LED] effect task did not stop in time");
+            else ledEffectTaskHandle = NULL;
         }
     }
 }

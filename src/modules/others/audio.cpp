@@ -315,18 +315,26 @@ bool stopAudioPlayback() {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
-    // Force cleanup if timeout
+    // The task did not finish in time (e.g. blocked in an SD read or an I2S write). It used to be
+    // "force cleaned" here: generator/source/output were deleted while the still-running task kept
+    // calling generator->loop() on them (use-after-free), and taskHandle was cleared so the next
+    // playback installed new objects that both tasks then drove on the same I2S port. Leave the
+    // objects to their owner instead: stopRequested stays set, the task frees everything and clears
+    // taskHandle when it gets there, and new playbacks are refused until then.
     if (g_audioPlayer->taskHandle != nullptr) {
-        Serial.println("WARNING: Stop timeout - forcing cleanup");
-        if (g_audioPlayer->lock(pdMS_TO_TICKS(500))) {
-            g_audioPlayer->cleanup();
-            g_audioPlayer->state = PLAYBACK_IDLE;
-            g_audioPlayer->taskHandle = nullptr;
-            g_audioPlayer->unlock();
-        }
+        Serial.println("WARNING: Stop timeout - playback task still finishing, cleanup left to it");
     }
 
     return true;
+}
+
+// True while an async playback task is still alive (possibly finishing a stop request).
+static bool audioTaskStillAlive() {
+    if (g_audioPlayer && g_audioPlayer->taskHandle != nullptr) {
+        Serial.println("ERROR: previous audio playback still stopping, try again");
+        return true;
+    }
+    return false;
 }
 
 bool pauseAudioPlayback() {
@@ -469,6 +477,7 @@ bool playAudioFile(FS *fs, String filepath, PlaybackMode mode) {
 
     // Stop any current playback
     if (isAudioPlaying()) { stopAudioPlayback(); }
+    if (audioTaskStillAlive()) return false; // the previous playback still owns I2S port 0
 
     _setup_codec_speaker(true);
 
@@ -553,6 +562,7 @@ bool playAudioRTTTLString(String song, PlaybackMode mode) {
     }
 
     if (isAudioPlaying()) { stopAudioPlayback(); }
+    if (audioTaskStillAlive()) return false; // the previous playback still owns I2S port 0
 
     _setup_codec_speaker(true);
 
@@ -625,6 +635,7 @@ bool tts(String text, PlaybackMode mode) {
 
     // Stop any current playback
     if (isAudioPlaying()) { stopAudioPlayback(); }
+    if (audioTaskStillAlive()) return false; // the previous playback still owns I2S port 0
 
     _setup_codec_speaker(true);
 
@@ -665,6 +676,7 @@ void playTone(unsigned int frequency, unsigned long duration, short waveType, Pl
 
     // Stop any current playback
     if (isAudioPlaying()) { stopAudioPlayback(); }
+    if (audioTaskStillAlive()) return; // the previous playback still owns I2S port 0
 
     _setup_codec_speaker(true);
 

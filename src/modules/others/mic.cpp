@@ -105,6 +105,45 @@ static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
     // return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
 }
 
+static bool isGPIOOutput(gpio_num_t gpio);
+
+// GPIO0 is a navigation button on several boards (the encoder push button on the T-Embed), while on
+// others (M5 sticks) it is the PDM clock of the microphone. The hold/restore dance below is only
+// needed in the second case; applying it unconditionally, together with the old unconditional
+// gpio_reset_pin(GPIO_NUM_0) in deinitMicroPhone() (which, on IDF 5, also disables the pad input),
+// meant the mic code reconfigured a button it never uses.
+static bool micUsesGpio0() {
+    const BruceConfigPins::MicPins &mic = bruceConfigPins.mic_bus;
+    return mic.clk == GPIO_NUM_0 || mic.ws == GPIO_NUM_0 || mic.data == GPIO_NUM_0;
+}
+
+struct MicGpio0Guard {
+    bool active = false;
+    bool wasInput = false;
+};
+
+static MicGpio0Guard micGpio0Protect() {
+    MicGpio0Guard g;
+    if (!micUsesGpio0()) return g;
+    g.active = true;
+    if (!isGPIOOutput(GPIO_NUM_0)) {
+        g.wasInput = true;
+        gpio_hold_en(GPIO_NUM_0);
+    }
+    return g;
+}
+
+static void micGpio0Restore(const MicGpio0Guard &g) {
+    if (!g.active) return;
+    if (g.wasInput) {
+        gpio_hold_dis(GPIO_NUM_0);
+        pinMode(GPIO_NUM_0, INPUT);
+    } else {
+        pinMode(GPIO_NUM_0, OUTPUT);
+        digitalWrite(GPIO_NUM_0, LOW);
+    }
+}
+
 bool deinitMicroPhone() {
     // Disable codec, if exists
     _setup_codec_mic(false);
@@ -114,7 +153,12 @@ bool deinitMicroPhone() {
         err |= i2s_del_channel(i2s_chan);
         i2s_chan = nullptr;
     }
-    gpio_reset_pin(GPIO_NUM_0);
+    // Hand the microphone lines back to plain GPIO (detaches them from the I2S matrix), and only
+    // those: on the T-Embed the PDM clock is GPIO39 and GPIO0 is the encoder button.
+    const BruceConfigPins::MicPins &mic = bruceConfigPins.mic_bus;
+    if (mic.clk != GPIO_NUM_NC) gpio_reset_pin(mic.clk);
+    if (mic.ws != GPIO_NUM_NC) gpio_reset_pin(mic.ws);
+    if (mic.data != GPIO_NUM_NC) gpio_reset_pin(mic.data);
     return err;
 }
 
@@ -192,17 +236,36 @@ static esp_err_t micInitChannel(i2s_chan_handle_t chan, uint32_t sampleRate) {
     return i2s_channel_init_pdm_rx_mode(chan, &pdm_cfg);
 }
 
-bool InitI2SMicroPhone() {
+// forRecording: the WAV recorder writes every block to the SD card, which shares the SPI host with
+// the display (and the CC1101) on this hardware and can stall for tens of ms while FAT allocates a
+// cluster. The spectrum's 8 x 124 frame ring only holds ~20ms at 48kHz, so recordings lost audio
+// on every stall; recordings get a ~170ms ring instead (16KB of DMA memory, only while recording).
+static bool InitI2SMicroPhone(bool forRecording) {
+    // A channel left over by an aborted session would make i2s_new_channel() fail forever
+    if (i2s_chan) deinitMicroPhone();
     // Enable codec, if exists
     _setup_codec_mic(true);
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chan_cfg.dma_desc_num = 8;
-    chan_cfg.dma_frame_num = SPECTRUM_HEIGHT;
+    chan_cfg.dma_frame_num = forRecording ? 1023 : SPECTRUM_HEIGHT;
     esp_err_t err = i2s_new_channel(&chan_cfg, NULL, &i2s_chan);
-    if (err == ESP_OK) err = micInitChannel(i2s_chan, MIC_SAMPLE_RATE);
+    if (err != ESP_OK) {
+        i2s_chan = nullptr;
+        Serial.printf("[MIC] i2s_new_channel failed: %s (speaker busy?)\n", esp_err_to_name(err));
+        _setup_codec_mic(false);
+        return false;
+    }
+    err = micInitChannel(i2s_chan, MIC_SAMPLE_RATE);
     if (err == ESP_OK) err = i2s_channel_enable(i2s_chan);
-    return (err == ESP_OK);
+    if (err != ESP_OK) {
+        Serial.printf("[MIC] I2S init failed: %s\n", esp_err_to_name(err));
+        deinitMicroPhone(); // don't leak the channel: the next attempt would fail forever
+        return false;
+    }
+    return true;
 }
+
+bool InitI2SMicroPhone() { return InitI2SMicroPhone(false); }
 
 void mic_test_one_task() {
     tft.fillScreen(TFT_BLACK);
@@ -300,14 +363,14 @@ bool isGPIOOutput(gpio_num_t gpio) {
 
 void mic_test() {
     ioExpander.turnPinOnOff(IO_EXP_MIC, HIGH);
-    // Devices that use GPIO 0 to navigation (or any other purposes) will break after start mic
-    bool gpioInput = false;
-    if (!isGPIOOutput(GPIO_NUM_0)) {
-        gpioInput = true;
-        gpio_hold_en(GPIO_NUM_0);
-    }
+    MicGpio0Guard gpio0Guard = micGpio0Protect();
     Serial.println("Mic Spectrum start");
-    InitI2SMicroPhone();
+    if (!InitI2SMicroPhone()) {
+        micGpio0Restore(gpio0Guard);
+        ioExpander.turnPinOnOff(IO_EXP_MIC, LOW);
+        displayError("Mic init failed", true);
+        return;
+    }
     // Alloc buffers in PSRAM if available
     if (psramFound()) {
         i2s_buffer = (int16_t *)ps_malloc(FFT_SIZE * sizeof(int16_t));
@@ -317,6 +380,14 @@ void mic_test() {
         fftHistory = (uint8_t *)malloc(HISTORY_LEN * SPECTRUM_HEIGHT);
     }
     if (!i2s_buffer || !fftHistory) {
+        // Used to return with the I2S channel still running and GPIO0 still held
+        free(i2s_buffer);
+        free(fftHistory);
+        i2s_buffer = nullptr;
+        fftHistory = nullptr;
+        deinitMicroPhone();
+        micGpio0Restore(gpio0Guard);
+        ioExpander.turnPinOnOff(IO_EXP_MIC, LOW);
         displayError("Fail to alloc buffers, exiting", true);
         return;
     }
@@ -332,13 +403,7 @@ void mic_test() {
 
     delay(10);
     if (deinitMicroPhone()) Serial.println("Fail disabling I2S Driver");
-    if (gpioInput) {
-        gpio_hold_dis(GPIO_NUM_0);
-        pinMode(GPIO_NUM_0, INPUT);
-    } else {
-        pinMode(GPIO_NUM_0, OUTPUT);
-        digitalWrite(GPIO_NUM_0, LOW);
-    }
+    micGpio0Restore(gpio0Guard);
     Serial.println("Spectrum finished");
     ioExpander.turnPinOnOff(IO_EXP_MIC, LOW);
 }
@@ -407,16 +472,11 @@ bool mic_record_wav_to_path(
 
     ioExpander.turnPinOnOff(IO_EXP_MIC, HIGH);
 
-    // GPIO PROTECTION: Centrally managed here (safe for JS and GUI)
-    bool gpioInput = false;
-    if (!isGPIOOutput(GPIO_NUM_0)) {
-        gpioInput = true;
-        gpio_hold_en(GPIO_NUM_0);
-    }
+    MicGpio0Guard gpio0Guard = micGpio0Protect(); // safe for JS and GUI
 
     bool ok = false;
     do {
-        if (!InitI2SMicroPhone()) break;
+        if (!InitI2SMicroPhone(true)) break;
 
         // Buffer Allocation
         if (psramFound()) i2s_buffer = (int16_t *)ps_malloc(FFT_SIZE * sizeof(int16_t));
@@ -488,14 +548,7 @@ bool mic_record_wav_to_path(
     delay(10);
     deinitMicroPhone();
 
-    // Restore GPIO
-    if (gpioInput) {
-        gpio_hold_dis(GPIO_NUM_0);
-        pinMode(GPIO_NUM_0, INPUT);
-    } else {
-        pinMode(GPIO_NUM_0, OUTPUT);
-        digitalWrite(GPIO_NUM_0, LOW);
-    }
+    micGpio0Restore(gpio0Guard);
 
     ioExpander.turnPinOnOff(IO_EXP_MIC, LOW);
     return ok;
@@ -971,13 +1024,8 @@ bool mic_capture_samples(
 
     *outSampleRate = sampleRate;
 
-    // GPIO PROTECTION (fixed: IO_EXP_MIC not IOEXP_MIC)
     ioExpander.turnPinOnOff(IO_EXP_MIC, HIGH);
-    bool gpioInput = false;
-    if (!isGPIOOutput(GPIO_NUM_0)) {
-        gpioInput = true;
-        gpio_hold_en(GPIO_NUM_0);
-    }
+    MicGpio0Guard gpio0Guard = micGpio0Protect();
 
     bool ok = false;
     i2s_chan_handle_t temp_i2s_chan = nullptr;
@@ -1043,14 +1091,7 @@ cleanup:
 
     delay(10);
 
-    // Restore GPIO
-    if (gpioInput) {
-        gpio_hold_dis(GPIO_NUM_0);
-        pinMode(GPIO_NUM_0, INPUT);
-    } else {
-        pinMode(GPIO_NUM_0, OUTPUT);
-        digitalWrite(GPIO_NUM_0, LOW);
-    }
+    micGpio0Restore(gpio0Guard);
 
     ioExpander.turnPinOnOff(IO_EXP_MIC, LOW);
 

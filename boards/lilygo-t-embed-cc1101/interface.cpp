@@ -88,8 +88,12 @@ void _setup_gpio() {
         (gpio_num_t)11, (gpio_num_t)10, (gpio_num_t)9, (gpio_num_t)44, (gpio_num_t)43, GPIO_NUM_NC
     }; // sck,miso,mosi,cs,int,rst (no W5500_RST_PIN on this env -> falls back to -1)
 #endif
+    // The NS4168 amplifier derives its clock from BCLK and has no MCLK input. MCLK used to be routed
+    // to GPIO39 (a leftover of the old -DMCLK=PIN_CLK flag), which is the PDM clock line of the
+    // onboard microphone: every playback drove a 12 MHz clock into the mic and left GPIO39 attached
+    // to the I2S matrix. Leave MCLK unconnected.
     bruceConfigPins.speaker_bus = {
-        (gpio_num_t)46, (gpio_num_t)40, (gpio_num_t)7, (gpio_num_t)39
+        (gpio_num_t)46, (gpio_num_t)40, (gpio_num_t)7, GPIO_NUM_NC
     }; // bclk,ws,dout,mclk
     bruceConfigPins.mic_bus = {(gpio_num_t)39, (gpio_num_t)42, GPIO_NUM_NC, MIC_TYPE_PDM}; // clk,data
 #else
