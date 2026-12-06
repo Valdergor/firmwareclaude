@@ -113,11 +113,26 @@ void BruceConfig::fromFile(bool checkFS) {
 
     // Deserialize the JSON document
     JsonDocument jsonDoc;
-    if (deserializeJson(jsonDoc, file)) {
+    DeserializationError derr = deserializeJson(jsonDoc, file);
+    file.close(); // close on every path: the error return used to leak the handle
+    if (derr) {
         Serial.println("Failed to read config file, using default configuration");
-        return;
+        // A truncated/corrupt main file: try the backup factoryReset() leaves behind before
+        // falling back to defaults, so a half-finished previous save does not lose everything.
+        String bak = "/bak." + String(filepath).substring(1);
+        if (fs->exists(bak)) {
+            File bf = fs->open(bak, FILE_READ);
+            if (bf) {
+                JsonDocument bdoc;
+                DeserializationError berr = deserializeJson(bdoc, bf);
+                bf.close();
+                if (!berr) {
+                    jsonDoc = bdoc;
+                    Serial.println("Recovered configuration from backup");
+                } else return;
+            } else return;
+        } else return;
     }
-    file.close();
 
     JsonObject setting = jsonDoc.as<JsonObject>();
     int count = 0;
@@ -447,20 +462,33 @@ void BruceConfig::saveFile() {
     FS *fs = &LittleFS;
     JsonDocument jsonDoc = toJson();
 
-    // Open file for writing
-    File file = fs->open(filepath, FILE_WRITE);
+    // Write to a temporary file first, then rename over the real one. Opening the config file
+    // directly with FILE_WRITE truncated it to zero before the new data was written, so an
+    // interrupted or failed write (full FS, power loss) destroyed the whole configuration.
+    String tmpPath = String(filepath) + ".tmp";
+    File file = fs->open(tmpPath, FILE_WRITE);
     if (!file) {
-        log_e("Failed to open config file");
-        file.close();
+        log_e("Failed to open config temp file");
         return;
-    };
+    }
 
-    // Serialize JSON to file
-    serializeJsonPretty(jsonDoc, Serial);
-    if (serializeJsonPretty(jsonDoc, file) < 5) log_e("Failed to write config file");
-    else log_i("config file written successfully");
-
+    size_t written = serializeJsonPretty(jsonDoc, file);
+    file.flush();
     file.close();
+
+    if (written < 5) {
+        log_e("Failed to write config file");
+        fs->remove(tmpPath); // leave the previous good config untouched
+        return;
+    }
+
+    fs->remove(filepath);               // rename() fails if the destination exists on some FS
+    if (!fs->rename(tmpPath, filepath)) {
+        log_e("Failed to commit config file");
+        fs->remove(tmpPath);
+        return;
+    }
+    log_i("config file written successfully");
 
     if (setupSdCard()) copyToFs(LittleFS, SD, filepath, false);
 }

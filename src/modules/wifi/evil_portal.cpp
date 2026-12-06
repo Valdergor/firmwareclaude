@@ -269,6 +269,10 @@ void EvilPortal::setupRoutes() {
 
 void EvilPortal::restartWiFi(bool reset) {
     webServer.end();
+    // Drop the previous route table before setupRoutes() re-adds it. Without this every SSID
+    // change stacked another full set of handlers (and another CaptiveRequestHandler) on the same
+    // server object, growing the heap on each restart. reset() frees the owned handlers.
+    webServer.reset();
     dnsServer->stop();
     vTaskDelay(100 / portTICK_PERIOD_MS);
 
@@ -737,6 +741,15 @@ void EvilPortal::credsController(AsyncWebServerRequest *request) {
     }
 
     capturedCredentialsHtml = htmlResponse + capturedCredentialsHtml;
+    // Newest entries are prepended, so the page grows without bound over a long session with many
+    // clients and eventually exhausts the heap. Keep only the most recent entries by trimming the
+    // old tail at a list-item boundary.
+    const size_t kMaxCredsHtml = 8192;
+    if (capturedCredentialsHtml.length() > kMaxCredsHtml) {
+        int cut = capturedCredentialsHtml.lastIndexOf("<li", kMaxCredsHtml);
+        if (cut <= 0) cut = kMaxCredsHtml;
+        capturedCredentialsHtml = capturedCredentialsHtml.substring(0, cut);
+    }
     totalCapturedCredentials++;
 }
 

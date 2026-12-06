@@ -721,12 +721,17 @@ void configureWebServer() {
 
                 File editFile = fs->open(fileName, FILE_WRITE);
                 if (editFile) {
-                    if (editFile.write((const uint8_t *)fileContent.c_str(), fileContent.length())) {
+                    size_t toWrite = fileContent.length();
+                    size_t w = editFile.write((const uint8_t *)fileContent.c_str(), toWrite);
+                    editFile.flush();
+                    editFile.close();
+                    // A short write (card full / I/O error) used to report success because any
+                    // non-zero return was treated as OK, silently saving a truncated file.
+                    if (w == toWrite) {
                         request->send(200, "text/plain", "File edited: " + fileName);
                     } else {
                         request->send(500, "text/plain", "Failed to write to file: " + fileName);
                     }
-                    editFile.close();
                 } else {
                     request->send(500, "text/plain", "Failed to open file for writing: " + fileName);
                 }
