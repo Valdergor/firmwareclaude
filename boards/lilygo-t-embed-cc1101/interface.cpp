@@ -51,12 +51,21 @@ static DeviceEncoder encoderCfg() {
 #include "core/i2c_finder.h"
 #include "modules/rf/rf_utils.h"
 #include <Adafruit_PN532.h>
+#include <driver/gpio.h>
+#include <driver/rtc_io.h>
 
 /***************************************************************************************
 ** Function name: _setup_gpio()
 ** Description:   initial setup for the device
 ***************************************************************************************/
 void _setup_gpio() {
+#ifdef T_EMBED_1101
+    // checkReboot() latches the peripheral power switch and the backlight LOW through deep sleep
+    // (RTC pad hold). The hold survives the wake-up reset, so release it before driving the pins,
+    // otherwise CC1101/LEDs stay unpowered and the backlight dark after waking.
+    gpio_hold_dis((gpio_num_t)PIN_POWER_ON);
+    gpio_hold_dis((gpio_num_t)TFT_BL);
+#endif
 #ifdef GAUGE_BQ27220
     // lilygo-t-embed-cc1101 env (real discriminator: T_EMBED_1101/T_EMBED are never actually
     // defined by any -D flag in this codebase -- pre-existing dead macros, not touched here --
@@ -242,8 +251,13 @@ void powerDownNFC() {
 }
 
 void powerDownCC1101() {
-    if (!initRfModule("rx", bruceConfigPins.rfFreq)) { Serial.println("Can't init CC1101"); }
-
+    // goSleep() talks SPI through the driver: when the radio could not be initialised (absent, or
+    // held by another task) its SPI instance may never have been set, and the strobe dereferenced
+    // a null SPIClass right before deep sleep (panic/reboot instead of sleeping).
+    if (!initRfModule("rx", bruceConfigPins.rfFreq)) {
+        Serial.println("Can't init CC1101");
+        return;
+    }
     ELECHOUSE_cc1101.goSleep();
 }
 
@@ -361,8 +375,22 @@ void checkReboot() {
                     powerDownCC1101();
                     tft.sleep(true);
                     delay(1000); // Delay for debouncing ;)
+                    // Digital outputs are not retained in deep sleep: without a hold the power
+                    // switch (CC1101, nRF24, LEDs) and the backlight driver float, which can leave
+                    // them partly powered for the whole sleep. Latch both LOW (released in
+                    // _setup_gpio() on wake).
+                    hal_bright_set(TFT_BL, 0);
+                    ledcDetach(TFT_BL);
+                    pinMode(TFT_BL, OUTPUT);
+                    digitalWrite(TFT_BL, LOW);
+                    gpio_hold_en((gpio_num_t)TFT_BL);
                     digitalWrite(PIN_POWER_ON, LOW);
+                    gpio_hold_en((gpio_num_t)PIN_POWER_ON);
                     esp_sleep_enable_ext0_wakeup(GPIO_NUM_6, LOW);
+                    // Wake button: keep it pulled up in the RTC domain so a floating line can't
+                    // wake the device right away (ext0 keeps RTC peripherals powered).
+                    rtc_gpio_pullup_en(GPIO_NUM_6);
+                    rtc_gpio_pulldown_dis(GPIO_NUM_6);
                     esp_deep_sleep_start();
                 }
 

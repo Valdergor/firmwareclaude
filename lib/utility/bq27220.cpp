@@ -159,18 +159,25 @@ uint16_t BQ27220::writeCtrlWord(uint16_t fun)
     return 0;
 }
 
+// Both helpers report bus errors now: they used to return true unconditionally, so a NACK or a
+// wedged sys_i2c bus (shared with the PMIC and the PN532 on the T-Embed CC1101) read as 0xFFFF,
+// which setDesignCap()'s status polls took for "config update mode entered/left".
 bool BQ27220::i2cReadBytes(uint8_t subAddress, uint8_t *dest, uint8_t count)
 {
     wire->beginTransmission(addr);
     wire->write(subAddress);
-    wire->endTransmission(true);
+    if (wire->endTransmission(true) != 0)
+    {
+        memset(dest, 0xFF, count);
+        return false;
+    }
 
-    wire->requestFrom(addr, count);
+    size_t got = wire->requestFrom(addr, count);
     for (int i = 0; i < count; i++)
     {
-        dest[i] = wire->read();
+        dest[i] = (i < (int)got) ? wire->read() : 0xFF;
     }
-    return true;
+    return got == count;
 }
 
 bool BQ27220::i2cWriteBytes(uint8_t subAddress, uint8_t *src, uint8_t count)
@@ -181,8 +188,13 @@ bool BQ27220::i2cWriteBytes(uint8_t subAddress, uint8_t *src, uint8_t count)
     {
         wire->write(src[i]);
     }
-    wire->endTransmission(true);
-    return true;
+    return wire->endTransmission(true) == 0;
+}
+
+bool BQ27220::isPresent()
+{
+    wire->beginTransmission(addr);
+    return wire->endTransmission(true) == 0;
 }
 
 uint16_t BQ27220::writeWord(uint8_t addr, uint16_t fun) {
@@ -199,8 +211,11 @@ uint16_t BQ27220::getOperationStatus() { return readWord(BQ27220_COMMAND_OPERATI
 
 // refer https://www.ti.com/lit/ug/sluubd4a/sluubd4a.pdf
 bool BQ27220::setDesignCap(uint16_t capval) {
+    uint8_t raw[2];
+    if (!i2cReadBytes(BQ27220_COMMAND_OPERATION_STATUS, raw, 2)) return false; // gauge not answering
+    uint16_t opStatus = ((uint16_t)raw[1] << 8) | raw[0];
     bool isSeal = false;
-    if (OP_STATUS(getOperationStatus() >> 1 & 0b11) == OP_STATUS::SEALED) {
+    if (OP_STATUS(opStatus >> 1 & 0b11) == OP_STATUS::SEALED) {
         isSeal = true;
         if (!unseal()) return false;
     }
@@ -212,7 +227,10 @@ bool BQ27220::setDesignCap(uint16_t capval) {
     delayMicroseconds(2000);
     uint8_t num = 0;
     while ((getOperationStatus() >> 10 & 1) == 0) {
-        if (num++ > 10) return false;
+        if (num++ > 10) {
+            if (isSeal) seal();
+            return false;
+        }
         delay(100);
     }
     // design capacity
@@ -243,12 +261,20 @@ bool BQ27220::setDesignCap(uint16_t capval) {
     writeCtrlWord(BQ27220_CONTROL_EXIT_CFG_UPDATE_REINIT);
     delayMicroseconds(2000);
     num = 0;
+    // While CFGUPDATE is set the gauge stops gauging (SOC frozen until a reset), so never give up
+    // here without asking it once more to leave the mode, and re-seal it in any case.
+    bool exited = true;
     while ((getOperationStatus() >> 10 & 1) != 0) {
-        if (num++ > 10) return false;
+        if (num++ > 10) {
+            writeCtrlWord(BQ27220_CONTROL_EXIT_CFG_UPDATE_REINIT);
+            delay(100);
+            exited = false;
+            break;
+        }
         delay(100);
     }
     if (isSeal && !seal()) return false;
-    return true;
+    return exited;
 }
 
 uint8_t BQ27220::calculateCheckSum(uint8_t OldChkSum, uint16_t OldVal, uint16_t NewVal) {

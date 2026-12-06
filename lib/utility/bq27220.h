@@ -133,6 +133,7 @@ class BQ27220
 {
 public:
     BQ27220();
+    bool isPresent(); // ACK probe on the gauge address
     bool unseal();
     bool seal();
     uint16_t getTemp();

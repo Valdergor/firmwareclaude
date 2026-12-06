@@ -3,8 +3,23 @@
 
 #if defined(GAUGE_BQ27220)
 #include <bq27220.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 static BQ27220 gauge;
+
+// Every gauge read is "write the register pointer, then read": two separate I2C transactions. The
+// gauge is polled from the UI (status bar), the BLE battery service task and serial/JS commands, so
+// two tasks interleaving those pairs read each other's register (e.g. a voltage reported as the
+// charge percentage). Serialize whole gauge operations.
+static SemaphoreHandle_t gaugeMutex() {
+    static SemaphoreHandle_t m = xSemaphoreCreateRecursiveMutex();
+    return m;
+}
+struct GaugeLock {
+    GaugeLock() { xSemaphoreTakeRecursive(gaugeMutex(), portMAX_DELAY); }
+    ~GaugeLock() { xSemaphoreGiveRecursive(gaugeMutex()); }
+};
 #elif defined(ANALOG_BAT_PIN)
 #include <Arduino.h>
 
@@ -39,7 +54,14 @@ static float analogMv() { return (float)analogReadMilliVolts(analogPin) * analog
 bool hal_gauge_init(const DeviceGauge &cfg) {
 #if defined(GAUGE_BQ27220)
     if (cfg.design_capacity_mah == 0) return true; // don't do anything
-    if (gauge.getDesignCap() != cfg.design_capacity_mah) gauge.setDesignCap(cfg.design_capacity_mah);
+    GaugeLock lock;
+    // A failed read (gauge absent, bus busy) used to come back as 0xFFFF, never equal to the design
+    // capacity, so every such boot unsealed the gauge and rewrote its data flash blindly (and could
+    // leave it in CONFIG UPDATE mode, where it stops gauging).
+    if (!gauge.isPresent()) return false;
+    uint16_t current = gauge.getDesignCap();
+    if (current == 0 || current == 0xFFFF) return false;
+    if (current != cfg.design_capacity_mah) return gauge.setDesignCap(cfg.design_capacity_mah);
     return true;
 #elif defined(ANALOG_BAT_PIN)
     if (cfg.analog_pin >= 0) analogPin = cfg.analog_pin;
@@ -57,6 +79,7 @@ bool hal_gauge_init(const DeviceGauge &cfg) {
 
 int hal_gauge_get_percent() {
 #if defined(GAUGE_BQ27220)
+    GaugeLock lock;
     int percent = gauge.getChargePcnt();
     if (percent == 65535) return -1;
     return (percent < 0) ? 0 : (percent >= 100) ? 100 : percent;
@@ -73,6 +96,7 @@ int hal_gauge_get_percent() {
 
 bool hal_gauge_is_charging() {
 #if defined(GAUGE_BQ27220)
+    GaugeLock lock;
     return gauge.getIsCharging();
 #else
     bool charging = false;
@@ -128,6 +152,7 @@ bool hal_gauge_has_info() {
 
 bool hal_gauge_get_info(DeviceGaugeInfo &out) {
 #if defined(GAUGE_BQ27220)
+    GaugeLock lock;
     out.remain_cap_mah = gauge.getRemainCap();
     out.full_cap_mah = gauge.getFullChargeCap();
     out.design_cap_mah = gauge.getDesignCap();
