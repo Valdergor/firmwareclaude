@@ -24,7 +24,7 @@ TaskHandle_t interpreterTaskHandler = NULL;
 static int js_interrupt_handler(JSContext *ctx, void *opaque) {
     (void)ctx;
     (void)opaque;
-    return interpreter_state < 0 || (interpreter_state == 2 && check(EscPress));
+    return interpreter_state < 0 || (interpreter_state == 2 && check(EscPress)) || js_force_exit_requested();
 }
 
 static void stopInterpreterTask() {

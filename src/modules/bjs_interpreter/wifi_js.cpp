@@ -256,20 +256,23 @@ JSValue native_httpFetch(JSContext *ctx, JSValue *this_val, int argc, JSValue *a
             String chunkSizeStr = stream->readStringUntil('\r');
             stream->read();                                         // Consume '\n'
             int chunkSize = strtol(chunkSizeStr.c_str(), NULL, 16); // Convert hex to int
-            if (chunkSize == 0) break;                              // Last chunk
+            if (chunkSize <= 0) break;                              // Last chunk (or malformed size)
             contentLength += chunkSize;
+            char *grown;
+            payloadCap = (size_t)contentLength + 1;
             if (payload == NULL) {
-                payloadCap = (size_t)contentLength + 1;
-                payload = (char *)(psramFoundValue ? ps_malloc(payloadCap) : malloc(payloadCap));
+                grown = (char *)(psramFoundValue ? ps_malloc(payloadCap) : malloc(payloadCap));
             } else {
-                payloadCap = (size_t)contentLength + 1;
-                payload = (char *)(psramFoundValue ? ps_realloc(payload, payloadCap)
-                                                   : realloc(payload, payloadCap));
+                grown = (char *)(psramFoundValue ? ps_realloc(payload, payloadCap)
+                                                 : realloc(payload, payloadCap));
             }
-            if (payload == NULL) {
+            if (grown == NULL) {
+                // realloc failure leaves the old block allocated: free it instead of leaking it.
+                free(payload);
                 http.end();
                 return JS_ThrowInternalError(ctx, "httpFetch: Memory allocation failed!");
             }
+            payload = grown;
             // Read chunk data
             int toRead = chunkSize;
             while (toRead > 0) {

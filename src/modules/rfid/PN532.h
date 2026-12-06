@@ -35,6 +35,7 @@ public:
     // Constructor
     /////////////////////////////////////////////////////////////////////////////////////
     PN532(CONNECTION_TYPE connection_type = I2C);
+    ~PN532() override;
 
     /////////////////////////////////////////////////////////////////////////////////////
     // Life Cycle
@@ -61,6 +62,7 @@ private:
     bool _use_i2c;
     CONNECTION_TYPE _connection_type;
     I2CLease _i2cLease; // sys_i2c or i2c_bus, whichever the PN532 answered on
+    bool _begun = false; // begin() reached the chip: safe to send it PowerDown on destruction
 
     /////////////////////////////////////////////////////////////////////////////////////
     // Converters

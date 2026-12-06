@@ -54,6 +54,7 @@ public:
     bool init();
     uint32_t getFirmwareVersion();
     bool setPassiveActivationRetries(uint8_t maxRetries);
+    bool powerDown();
 
     bool SRIX_init();
     bool SRIX_initiate_select();

@@ -1939,14 +1939,30 @@ void installAppStoreJS() {
         return;
     }
 
-    File file = fs->open("/BruceJS/Tools/App Store.bin", FILE_WRITE);
+    // Stream into a temp file instead of buffering the whole body with getString(): a Wi-Fi
+    // drop mid-transfer must not replace a working App Store with a truncated one.
+    const char *tmpPath = "/BruceJS/Tools/App Store.bin.tmp";
+    const char *dstPath = "/BruceJS/Tools/App Store.bin";
+    File file = fs->open(tmpPath, FILE_WRITE);
     if (!file) {
+        http.end();
         displayWarning("Failed to save App Store", true);
         return;
     }
-    file.print(http.getString());
+    int written = http.writeToStream(&file);
     http.end();
     file.close();
+    if (written <= 0) {
+        fs->remove(tmpPath);
+        displayWarning("Download interrupted", true);
+        return;
+    }
+    if (fs->exists(dstPath)) fs->remove(dstPath);
+    if (!fs->rename(tmpPath, dstPath)) {
+        fs->remove(tmpPath);
+        displayWarning("Failed to save App Store", true);
+        return;
+    }
 
     // Check for old App Store.js and delete if found
     if (fs->exists("/BruceJS/Tools/App Store.js")) {

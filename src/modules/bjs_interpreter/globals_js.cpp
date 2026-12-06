@@ -200,6 +200,33 @@ JSValue js_clearInterval(JSContext *ctx, JSValue *this_val, int argc, JSValue *a
     return js_clearTimeout(ctx, this_val, argc, argv);
 }
 
+// Long-hold Esc (>= 1.5 s) on a foreground script = force quit.
+// EscPress is level-triggered and cleared by the input task every ~75 ms when nobody consumes it,
+// so a script that sits in delay() or between setInterval callbacks never sees a short press and
+// the bytecode interrupt handler (polled every 10000 ops) rarely catches it. A short press is
+// still left to the script itself; only a held button forces the exit.
+bool js_force_exit_requested() {
+    static uint32_t escHoldStart = 0;
+    static uint32_t escLastSeen = 0;
+    if (interpreter_state != 2 && interpreter_state != 3) {
+        escHoldStart = 0;
+        return false;
+    }
+    uint32_t now = millis();
+    if (EscPress) {
+        if (escHoldStart == 0 || now - escLastSeen > 400) escHoldStart = now ? now : 1;
+        escLastSeen = now;
+    } else if (escHoldStart != 0 && now - escLastSeen > 400) {
+        escHoldStart = 0;
+    }
+    if (escHoldStart != 0 && now - escHoldStart >= 1500) {
+        escHoldStart = 0;
+        EscPress = false;
+        return true;
+    }
+    return false;
+}
+
 void run_timers(JSContext *ctx) {
     int64_t min_delay;
     int64_t delayMs;
@@ -259,7 +286,16 @@ void run_timers(JSContext *ctx) {
             }
         }
         if (!has_timer) break;
-        if (min_delay > 0) { delay(min_delay); }
+        // Sleep in short slices so a stop request or a held Esc is honoured promptly.
+        uint32_t waitStart = millis();
+        while (min_delay > 0 && (int64_t)(millis() - waitStart) < min_delay) {
+            if (interpreter_state < 0) return;
+            if (js_force_exit_requested()) {
+                log_w("Script force-exited from timer loop");
+                return;
+            }
+            delay(20);
+        }
     }
 }
 
@@ -332,7 +368,14 @@ JSValue native_delay(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv)
     if (argc > 0 && JS_IsNumber(ctx, argv[0])) {
         int ms;
         JS_ToInt32(ctx, &ms, argv[0]);
-        vTaskDelay(pdMS_TO_TICKS(ms));
+        // Sliced wait: a long delay() must stay abortable (serial stop / held Esc).
+        uint32_t start = millis();
+        while (ms > 0 && (int32_t)(millis() - start) < ms) {
+            if (interpreter_state < 0) break;
+            if (js_force_exit_requested()) { return JS_ThrowInternalError(ctx, "Script interrupted"); }
+            uint32_t left = (uint32_t)ms - (millis() - start);
+            vTaskDelay(pdMS_TO_TICKS(left < 20 ? left : 20));
+        }
     }
     if (interpreter_state < 0) { return JS_ThrowInternalError(ctx, "Script exited"); }
     return JS_UNDEFINED;

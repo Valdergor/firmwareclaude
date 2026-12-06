@@ -329,6 +329,14 @@ PN532::PN532(CONNECTION_TYPE connection_type) {
         );
 }
 
+PN532::~PN532() {
+    // MxRtyPassiveActivation defaults to 0xFF, so the last InListPassiveTarget sent while waiting
+    // for a card keeps the chip polling with its RF field on after the app has returned to the
+    // menu. PowerDown aborts it and parks the PN532 (woken again by I2C/SPI or RST in begin()).
+    // Runs before the I2C lease member is released.
+    if (_begun && (!_use_i2c || _i2cLease)) nfc.powerDown();
+}
+
 bool PN532::begin() {
     // SPI mode never touches I2C (previously it still started i2c_bus, grabbing its pins).
     // The lease survives repeated begin() calls (e.g. Tag-O-Matic re-inits after an operation).
@@ -375,7 +383,8 @@ bool PN532::begin() {
         (int)(i2c_check || versiondata)
     );
 
-    return i2c_check || versiondata;
+    _begun = i2c_check || versiondata;
+    return _begun;
 }
 
 int PN532::read(int cardBaudRate) {

@@ -43,7 +43,12 @@ int getBattery() {
 
 void updateClockTimezone() {
     timeClient.begin();
-    timeClient.update();
+    bool synced = timeClient.update();
+    // Release the UDP socket; update() re-opens it on the next sync.
+    timeClient.end();
+    // NTP unreachable (no internet / Wi-Fi dropped) and never synced before: getEpochTime()
+    // would be ~1970 and overwrite a valid (restored or manually set) clock.
+    if (!synced && !timeClient.isTimeSet()) return;
 
     timeClient.setTimeOffset(bruceConfig.tmz * 3600);
 

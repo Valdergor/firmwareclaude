@@ -248,6 +248,15 @@ bool Arduino_PN532_SRIX::setPassiveActivationRetries(uint8_t maxRetries) {
     return sendCommandCheckAck(_packetbuffer, 5);
 }
 
+// Abort any pending (endless, MxRty=0xFF) InListPassiveTarget and enter PowerDown: RF field off.
+// Wake-up sources: I2C / SPI host access (init() also pulses RST when wired).
+bool Arduino_PN532_SRIX::powerDown() {
+    _packetbuffer[0] = 0x16; // PN532 PowerDown
+    _packetbuffer[1] = 0xC0; // wake on I2C or SPI
+    _packetbuffer[2] = 0x00; // no IRQ generation
+    return sendCommandCheckAck(_packetbuffer, 3);
+}
+
 // ========== SRIX FUNCTIONS ==========
 
 bool Arduino_PN532_SRIX::SRIX_init() {

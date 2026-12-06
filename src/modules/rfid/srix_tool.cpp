@@ -25,6 +25,8 @@ SRIXTool::SRIXTool() {
 }
 
 SRIXTool::~SRIXTool() {
+    // Turn the RF field off: SRIX_init() leaves an endless InListPassiveTarget running.
+    if (nfc && _i2cLease) nfc->powerDown();
     delete nfc; // before the lease (a member) releases the bus it talks through
 }
 

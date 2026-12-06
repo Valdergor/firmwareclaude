@@ -14,6 +14,7 @@ JSValue js_clearTimeout(JSContext *ctx, JSValue *this_val, int argc, JSValue *ar
 JSValue js_setInterval(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv);
 JSValue js_clearInterval(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv);
 void run_timers(JSContext *ctx);
+bool js_force_exit_requested();
 
 int js_add_main_timer(JSContext *ctx, JSValue func);
 

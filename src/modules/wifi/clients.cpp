@@ -13,6 +13,7 @@
 #include "core/wifi/wifi_common.h"
 #include <Arduino.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <esp_event.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
@@ -762,6 +763,7 @@ void finishSessionUi(const String &title) {
 void sshWorkerTask(void *pvParameters) {
     std::unique_ptr<char[]> buffer(new char[CLIENT_IO_BUFFER_SIZE]);
     int strictHostKeyChecking = 0;
+    long sshTimeoutSeconds = 10;
     ssh_session sshSession = nullptr;
     ssh_channel sshChannel = nullptr;
     bool stdoutPollingEnabled = true;
@@ -785,6 +787,10 @@ void sshWorkerTask(void *pvParameters) {
     ssh_options_set(sshSession, SSH_OPTIONS_KNOWNHOSTS, SSH_USER_KNOWN_HOSTS_PATH);
     ssh_options_set(sshSession, SSH_OPTIONS_GLOBAL_KNOWNHOSTS, SSH_GLOBAL_KNOWN_HOSTS_PATH);
     ssh_options_set(sshSession, SSH_OPTIONS_STRICTHOSTKEYCHECK, &strictHostKeyChecking);
+    // Without an explicit timeout libssh waits forever in blocking calls (auth, channel open,
+    // window waits, channel close flush). A Wi-Fi drop there would hang this task and with it
+    // finishSessionUi(), which waits for the task to exit.
+    ssh_options_set(sshSession, SSH_OPTIONS_TIMEOUT, &sshTimeoutSeconds);
 
     if (!WiFi.isConnected()) {
         markSessionClosed("WiFi disconnected before SSH connect.", true);
@@ -1006,10 +1012,48 @@ void telnetWorkerTask(void *pvParameters) {
     }
 
     setsockopt(telnetSock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    {
+        // Bound blocking send() so a dead link cannot stall the worker (and the UI waiting on it).
+        struct timeval sendTimeout = {.tv_sec = 5, .tv_usec = 0};
+        setsockopt(telnetSock, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, sizeof(sendTimeout));
+    }
 
-    if (connect(telnetSock, (struct sockaddr *)&dest_addr, sizeof(dest_addr)) != 0) {
-        markSessionClosed("Socket connection failed.", true);
-        goto TELNET_EXIT;
+    {
+        // Non-blocking connect so Esc / Wi-Fi loss can abort instead of waiting for lwIP's
+        // SYN retry sequence (which can exceed a minute for an unreachable host).
+        int flags = fcntl(telnetSock, F_GETFL, 0);
+        fcntl(telnetSock, F_SETFL, flags | O_NONBLOCK);
+        int rc = connect(telnetSock, (struct sockaddr *)&dest_addr, sizeof(dest_addr));
+        if (rc != 0 && errno != EINPROGRESS) {
+            markSessionClosed("Socket connection failed.", true);
+            goto TELNET_EXIT;
+        }
+        if (rc != 0) {
+            uint32_t connectStart = millis();
+            bool connected = false;
+            while (!isStopRequested() && WiFi.isConnected() && millis() - connectStart < 15000) {
+                fd_set writeSet;
+                FD_ZERO(&writeSet);
+                FD_SET(telnetSock, &writeSet);
+                struct timeval waitTime = {.tv_sec = 0, .tv_usec = 200000};
+                int sel = select(telnetSock + 1, nullptr, &writeSet, nullptr, &waitTime);
+                if (sel < 0) break;
+                if (sel == 0) continue;
+                int sockErr = 0;
+                socklen_t errLen = sizeof(sockErr);
+                getsockopt(telnetSock, SOL_SOCKET, SO_ERROR, &sockErr, &errLen);
+                connected = (sockErr == 0);
+                break;
+            }
+            if (!connected) {
+                markSessionClosed(
+                    isStopRequested() ? "Telnet session closed." : "Socket connection failed.",
+                    !isStopRequested()
+                );
+                goto TELNET_EXIT;
+            }
+        }
+        fcntl(telnetSock, F_SETFL, flags & ~O_NONBLOCK);
     }
 
     markSessionReady();
@@ -1021,7 +1065,20 @@ void telnetWorkerTask(void *pvParameters) {
         }
 
         String outbound = takeQueuedCommand();
-        if (!outbound.isEmpty()) { send(telnetSock, outbound.c_str(), outbound.length(), 0); }
+        if (!outbound.isEmpty()) {
+            int sent = send(telnetSock, outbound.c_str(), outbound.length(), 0);
+            if (sent < 0 && errno != EWOULDBLOCK && errno != EAGAIN) {
+                markSessionClosed("Telnet send error.", true);
+                goto TELNET_EXIT;
+            }
+        }
+
+        // Same back-pressure as SSH: let the UI drain before pulling more data, otherwise a
+        // fast remote stream grows queuedOutput without bound and exhausts the heap.
+        if (isQueuedOutputBackedUp()) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
 
         int len = recv(telnetSock, buffer.get(), CLIENT_IO_BUFFER_SIZE - 1, 0);
         if (len > 0) {
