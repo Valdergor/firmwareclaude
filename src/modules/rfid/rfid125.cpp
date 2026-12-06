@@ -44,6 +44,16 @@ RFID125::RFID125(RFID125_State initial_state) {
     setup();
 }
 
+RFID125::~RFID125() {
+    // setup() allocates a HardwareSerial with new; without this the UART object leaked on every
+    // entry/exit of the 125 kHz reader.
+    if (_stream) {
+        _stream->end();
+        delete _stream;
+        _stream = NULL;
+    }
+}
+
 void RFID125::setup() {
     _stream = new HardwareSerial(1);
     _stream->begin(9600, SERIAL_8N1, RFID125_RX_PIN, RFID125_TX_PIN);
@@ -55,8 +65,9 @@ void RFID125::setup() {
 
 void RFID125::loop() {
     while (1) {
-        if (check(EscPress)) {
-            _stream->end();
+        // Honour an external returnToMenu too, not only the local Esc check, so the reader never
+        // stays stuck spinning when another module asks the UI to come back.
+        if (returnToMenu || check(EscPress)) {
             returnToMenu = true;
             break;
         }
@@ -226,6 +237,7 @@ bool RFID125::read_card_data() {
 }
 
 void RFID125::clear_stream() {
+    if (!_stream) return;
     while (_stream->available()) _stream->read();
 }
 

@@ -174,7 +174,7 @@ bool txIrFile(FS *fs, const String &filepath, bool hideDefaultUI) {
                         Serial.println("Value: " + value);
                     } else if (line.startsWith("bits:")) {
                         bits = line.substring(strlen("bits:")).toInt();
-                        Serial.println("bits: " + bits);
+                        Serial.println("bits: " + String(bits));
                     } else if (line.indexOf("#") != -1) { // TODO: also detect EOF
                         IRCode code(protocol, address, command, value, bits);
                         sendIRCommand(&code, hideDefaultUI);
@@ -612,11 +612,23 @@ void sendRawCommand(uint16_t frequency, String rawData, bool hideDefaultUI) {
     irsend.begin();
     if (!hideDefaultUI) { displayTextLine("Sending.."); }
 
+    // IRremote interprets the frequency as kHz and divides by it internally: a 0 here (missing or
+    // unparsed field) produces garbage timing / a divide, so fall back to the 38 kHz default.
+    if (frequency == 0) frequency = 38;
+
     uint16_t dataBufferSize = 1;
     for (int i = 0; i < rawData.length(); i++) {
         if (rawData[i] == ' ') dataBufferSize += 1;
     }
     uint16_t *dataBuffer = (uint16_t *)malloc((dataBufferSize) * sizeof(uint16_t));
+    if (dataBuffer == NULL) {
+        // A huge or corrupt raw line can ask for more than the heap has; writing into the parsed
+        // buffer without this check dereferenced a null pointer and crashed the device.
+        Serial.println("sendRawCommand: out of memory for raw buffer");
+        if (!hideDefaultUI) displayError("IR: out of memory", true);
+        digitalWrite(bruceConfigPins.irTx, LED_OFF);
+        return;
+    }
 
     uint16_t count = 0;
     // Parse raw data string
@@ -626,6 +638,12 @@ void sendRawCommand(uint16_t frequency, String rawData, bool hideDefaultUI) {
         String dataChunk = rawData.substring(0, delimiterIndex);
         rawData.remove(0, delimiterIndex + 1);
         dataBuffer[count++] = (dataChunk.toInt());
+    }
+
+    if (count == 0) { // nothing valid parsed: do not key the emitter with an empty frame
+        free(dataBuffer);
+        digitalWrite(bruceConfigPins.irTx, LED_OFF);
+        return;
     }
 
     Serial.println("Parsing raw data complete.");
