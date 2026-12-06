@@ -439,10 +439,11 @@ char *readBigFile(FS *fs, const String &filepath, bool binary, size_t *fileSize)
 
     size_t fileLen = file.size();
     char *buf = (char *)(psramFound() ? ps_malloc(fileLen + 1) : malloc(fileLen + 1));
-    if (fileSize != NULL) { *fileSize = file.size(); }
 
     if (!buf) {
         Serial.printf("Could not allocate memory for file: %s\n", filepath.c_str());
+        file.close(); // the error path used to return without closing, leaking the handle
+        if (fileSize != NULL) { *fileSize = 0; }
         return NULL;
     }
 
@@ -450,11 +451,19 @@ char *readBigFile(FS *fs, const String &filepath, bool binary, size_t *fileSize)
     while (bytesRead < fileLen && file.available()) {
         size_t toRead = fileLen - bytesRead;
         if (toRead > 512) { toRead = 512; }
-        file.read((uint8_t *)(buf + bytesRead), toRead);
-        bytesRead += toRead;
+        int r = file.read((uint8_t *)(buf + bytesRead), toRead);
+        // read() returns <=0 on an I/O error or a card pulled mid-read. The old code assumed the
+        // full chunk and advanced regardless, leaving the tail of the buffer as uninitialised heap
+        // that callers then parsed as script bytes. Stop at what was actually read instead.
+        if (r <= 0) break;
+        bytesRead += (size_t)r;
     }
     buf[bytesRead] = '\0';
     file.close();
+
+    // Report the number of bytes actually read, not the declared size, so a truncated read does
+    // not make callers run past the valid data.
+    if (fileSize != NULL) { *fileSize = bytesRead; }
 
     return buf;
 }

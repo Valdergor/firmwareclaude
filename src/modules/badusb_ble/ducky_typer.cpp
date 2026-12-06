@@ -699,9 +699,19 @@ void ducky_startKb(HIDInterface *&hid, bool ble, int functionId) {
             hid = new USBHIDKeyboard();
             USB.begin();
 
+            // Escapable wait: without the Esc check this spun forever when the board was not
+            // plugged into a host, with no way out but a reboot. On cancel we set returnToMenu and
+            // leave hid valid (callers check returnToMenu; the ones that don't only issue HID
+            // writes, which a non-mounted device silently drops, so nothing dereferences null).
             while (!tud_mounted()) {
-                printStatusBadUSBBLE("Waiting USB Host...");
-                delay(500);
+                printStatusBadUSBBLE("Waiting USB Host... [ESC to cancel]");
+                for (int i = 0; i < 10 && !tud_mounted(); i++) {
+                    if (check(EscPress)) {
+                        returnToMenu = true;
+                        return;
+                    }
+                    delay(50);
+                }
             }
 
             printStatusBadUSBBLE("USB Host Connected");
