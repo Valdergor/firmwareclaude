@@ -12,6 +12,13 @@ volatile float frequency = 0.0;
 
 // Task handle for the periodic task
 TaskHandle_t rf_raw_emit_draw_handle = NULL;
+// Cooperative shutdown of the draw task. It must never be killed from outside with
+// vTaskDelete(handle): the display, the SD card and the CC1101 share one SPI host on this
+// hardware, and a task deleted in the middle of a draw call keeps TFT_eSPI's recursive mutex and
+// the SPI HAL lock forever (and leaves TFT_CS low), so the next tft/CC1101 access (deinitRfModule()
+// right after the emission) blocks for good.
+static volatile bool rf_raw_emit_draw_stop = false;
+static volatile bool rf_raw_emit_draw_done = true;
 
 // FreeRTOS task to handle periodic updates
 void rf_raw_emit_draw(void *parameter) {
@@ -27,7 +34,7 @@ void rf_raw_emit_draw(void *parameter) {
     tft.println("   Press [OK] to stop ");
     tft.setTextColor(bruceConfig.priColor, bruceConfig.bgColor);
 
-    while (1) {
+    while (!rf_raw_emit_draw_stop) {
         previousMillis = millis(); // Prevent screen power-saving
 
         rssiCount = static_cast<uint16_t>(rssiCount + 1);
@@ -56,6 +63,18 @@ void rf_raw_emit_draw(void *parameter) {
         // Delay for 100ms
         vTaskDelay(pdMS_TO_TICKS(100));
     }
+    rf_raw_emit_draw_done = true;
+    vTaskDelete(NULL); // self-delete only once every tft transaction has been closed
+}
+
+static void rf_raw_emit_draw_stop_and_wait() {
+    if (rf_raw_emit_draw_handle == NULL) return;
+    rf_raw_emit_draw_stop = true;
+    // The loop sleeps 100ms between frames, so it notices the flag well within this window.
+    const unsigned long start = millis();
+    while (!rf_raw_emit_draw_done && millis() - start < 2000) vTaskDelay(pdMS_TO_TICKS(5));
+    if (!rf_raw_emit_draw_done) Serial.println("[RF] emit draw task did not stop in time");
+    rf_raw_emit_draw_handle = NULL;
 }
 
 void rf_raw_emit(RawRecording &recorded, bool &returnToMenu) {
@@ -64,7 +83,7 @@ void rf_raw_emit(RawRecording &recorded, bool &returnToMenu) {
     escPressed = false;
     frequency = recorded.frequency;
 
-    initRfModule("tx", recorded.frequency);
+    if (!initRfModule("tx", recorded.frequency)) return;
 
     gpio_num_t txPin = gpio_num_t(bruceConfigPins.rfTx);
     if (bruceConfigPins.rfModule == CC1101_SPI_MODULE) txPin = gpio_num_t(bruceConfigPins.CC1101_bus.io0);
@@ -73,7 +92,12 @@ void rf_raw_emit(RawRecording &recorded, bool &returnToMenu) {
 
     // Create the FreeRTOS task for periodic updates
     // Larger stack prevents stack canary resets while drawing
-    xTaskCreate(rf_raw_emit_draw, "RawEmitDraw", 4096, NULL, 1, &rf_raw_emit_draw_handle);
+    rf_raw_emit_draw_stop = false;
+    rf_raw_emit_draw_done = false;
+    if (xTaskCreate(rf_raw_emit_draw, "RawEmitDraw", 4096, NULL, 1, &rf_raw_emit_draw_handle) != pdPASS) {
+        rf_raw_emit_draw_handle = NULL;
+        rf_raw_emit_draw_done = true;
+    }
 
     for (size_t i = 0; i < recorded.codes.size(); ++i) {
         // Send the RMT code
@@ -98,11 +122,10 @@ void rf_raw_emit(RawRecording &recorded, bool &returnToMenu) {
         if (selPressed || escPressed) break;
     }
 
-    // Stop the FreeRTOS task
-    if (rf_raw_emit_draw_handle != NULL) {
-        vTaskDelete(rf_raw_emit_draw_handle); // Delete only the periodic task
-        rf_raw_emit_draw_handle = NULL;       // Reset the handle
-    }
+    // Release the TX line first so the carrier stops even if the draw task is slow to quit
+    digitalWrite(txPin, LOW);
+    // Stop the FreeRTOS task (cooperatively, see rf_raw_emit_draw_stop)
+    rf_raw_emit_draw_stop_and_wait();
 
     deinitRfModule();
 

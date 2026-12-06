@@ -200,6 +200,42 @@ conflicts = [
         r'#define RFAL_NFCA_N_RETRANS         2U',
         '#define RFAL_NFCA_N_RETRANS         4U'
     ),
+    # SmartRC-CC1101-Driver-Lib: SpiStart() ended the SPI transaction unconditionally before opening
+    # its own, and pulled CS low before taking the bus lock. When the CC1101 shares an SPIClass with
+    # the display (T-Embed CC1101: TFT, SD and CC1101 all sit on the display's HSPI host), a CC1101
+    # access from one task (serial/WebUI/JS command) while another task (UI) was drawing closed the
+    # *display's* transaction - giving back a mutex held by another task, which trips FreeRTOS'
+    # xTaskPriorityDisinherit assert - and selected the CC1101 while TFT traffic was on the wire.
+    # Only ever end the transaction this driver opened itself (the driver nests SpiStart() calls
+    # inside Init()/Reset(), which is why it ends one first), select the chip only while holding
+    # the bus, and deselect it before releasing the bus.
+    (
+        ".pio/libdeps/*/SmartRC-CC1101-Driver-Lib/ELECHOUSE_CC1101_SRC_DRV.cpp",
+        r'(?s)void ELECHOUSE_CC1101::SpiStart\(void\)\s*\{.*?\n\}',
+        '/* Bruce: SPI transaction owned by this driver, see patch_library_conflicts.py */\n'
+        'static bool bruce_cc1101_in_tx = false;\n'
+        'void ELECHOUSE_CC1101::SpiStart(void)\n'
+        '{\n'
+        '  digitalWrite(SS_PIN, HIGH);\n'
+        '  if (bruce_cc1101_in_tx) { cc_spi->endTransaction(); bruce_cc1101_in_tx = false; }\n'
+        '  if(_begin_end_logic) cc_spi->end();\n'
+        '  if(_begin_end_logic) cc_spi->begin(SCK_PIN,MISO_PIN,MOSI_PIN,SS_PIN);\n'
+        '  cc_spi->beginTransaction(SPISettings(2000000, MSBFIRST, SPI_MODE0));\n'
+        '  bruce_cc1101_in_tx = true;\n'
+        '  digitalWrite(SS_PIN, LOW);\n'
+        '}'
+    ),
+    (
+        ".pio/libdeps/*/SmartRC-CC1101-Driver-Lib/ELECHOUSE_CC1101_SRC_DRV.cpp",
+        r'(?s)void ELECHOUSE_CC1101::SpiEnd\(void\)\s*\{.*?\n\}',
+        'void ELECHOUSE_CC1101::SpiEnd(void)\n'
+        '{\n'
+        '  /* Bruce: deselect before releasing the shared bus */\n'
+        '  digitalWrite(SS_PIN, HIGH);\n'
+        '  if (bruce_cc1101_in_tx) { cc_spi->endTransaction(); bruce_cc1101_in_tx = false; }\n'
+        '  if(_begin_end_logic) cc_spi->end();\n'
+        '}'
+    ),
 ]
 
 for file_pattern, search, replace in conflicts:

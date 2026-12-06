@@ -234,7 +234,67 @@ void RfCodes::keeloq_step(uint16_t step) {
 
 // split_string + KeeloqKeystore moved to protocols/rf_keeloq.cpp.
 
+// ---- Radio ownership ----
+// The CC1101 (and the single-pin RF modules) is driven from several FreeRTOS tasks: the UI
+// (loopTask), the serial/WebUI/BLE command task and the JS interpreter task. The ELECHOUSE driver
+// keeps global state and every register sequence (Init, setMHZ, SetTx/SetRx) is multi-step, so a
+// second task re-initialising the radio in the middle of another one's capture or transmission
+// left it in a mixed RX/TX configuration (and, on this board, interleaved its transactions with
+// the display/SD ones on the shared SPI host). The task that initialises the radio now owns it
+// until it deinitialises it; other tasks are refused instead of silently taking it over.
+static portMUX_TYPE rfOwnerMux = portMUX_INITIALIZER_UNLOCKED;
+static TaskHandle_t rfOwnerTask = nullptr;
+
+static bool rfOwnerClaim() {
+    TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    bool ok;
+    taskENTER_CRITICAL(&rfOwnerMux);
+    ok = rfOwnerTask == nullptr || rfOwnerTask == me;
+    if (ok) rfOwnerTask = me;
+    taskEXIT_CRITICAL(&rfOwnerMux);
+    return ok;
+}
+
+static bool rfOwnerIsMeOrFree() {
+    TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    taskENTER_CRITICAL(&rfOwnerMux);
+    bool ok = rfOwnerTask == nullptr || rfOwnerTask == me;
+    taskEXIT_CRITICAL(&rfOwnerMux);
+    return ok;
+}
+
+static void rfOwnerRelease() {
+    TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    taskENTER_CRITICAL(&rfOwnerMux);
+    if (rfOwnerTask == me) rfOwnerTask = nullptr;
+    taskEXIT_CRITICAL(&rfOwnerMux);
+}
+
+bool rfModuleBusy() { return !rfOwnerIsMeOrFree(); }
+
+void rfModuleReleaseOwnership() {
+    TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    taskENTER_CRITICAL(&rfOwnerMux);
+    bool mine = rfOwnerTask == me;
+    taskEXIT_CRITICAL(&rfOwnerMux);
+    if (mine) deinitRfModule(); // idles the radio and drops the ownership
+}
+
+static bool initRfModuleImpl(String mode, float frequency);
+
 bool initRfModule(String mode, float frequency) {
+    if (!rfOwnerClaim()) {
+        Serial.printf("[RF] radio busy: in use by another task (caller '%s')\n", pcTaskGetName(NULL));
+        return false;
+    }
+    if (!initRfModuleImpl(mode, frequency)) {
+        rfOwnerRelease();
+        return false;
+    }
+    return true;
+}
+
+static bool initRfModuleImpl(String mode, float frequency) {
     // use default frequency if no one is passed
     if (!frequency) frequency = bruceConfigPins.rfFreq;
 
@@ -357,6 +417,11 @@ bool initRfModule(String mode, float frequency) {
 }
 
 void deinitRfModule() {
+    if (!rfOwnerIsMeOrFree()) {
+        // Another task is using the radio: idling it from here would cut its capture/TX short.
+        Serial.println("[RF] deinit skipped: radio owned by another task");
+        return;
+    }
     if (bruceConfigPins.rfModule == CC1101_SPI_MODULE) {
         if (cc1101_spi_ready) {
             ELECHOUSE_cc1101.setSidle();
@@ -367,6 +432,7 @@ void deinitRfModule() {
         ioExpander.turnPinOnOff(IO_EXP_CC_RX, LOW);
         ioExpander.turnPinOnOff(IO_EXP_CC_TX, LOW);
     } else digitalWrite(bruceConfigPins.rfTx, LED_OFF);
+    rfOwnerRelease();
 }
 
 void initCC1101once(SPIClass *SSPI) {

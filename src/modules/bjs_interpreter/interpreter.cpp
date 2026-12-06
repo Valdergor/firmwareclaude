@@ -2,6 +2,7 @@
 #include "interpreter.h"
 #include "core/display.h"
 #include "core/utils.h"
+#include "modules/rf/rf_utils.h"
 
 static void js_log_func(void *opaque, const void *buf, size_t buf_len) { fwrite(buf, 1, buf_len, stdout); }
 
@@ -143,6 +144,7 @@ void interpreterHandler(void *pvParameters) {
 
     js_timers_deinit(ctx);
     i2c_js_release(); // frees the i2c_bus pins (or restores sys_i2c clock) taken by i2c.begin()
+    rfModuleReleaseOwnership(); // a script that never called subghz end must not keep the radio
     JS_FreeContext(ctx);
     free(mem_buf);
 

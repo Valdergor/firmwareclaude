@@ -3,6 +3,52 @@
 #include "protocols/rf_decoder.h"
 #include "rf_utils.h"
 #include <ELECHOUSE_CC1101_SRC_DRV.h>
+#include <esp_heap_caps.h>
+
+// Memory budget for one raw capture. Every received burst is a separate heap block and a noisy
+// band can deliver hundreds of them per second, so without a cap a 20s capture could drain the
+// internal heap (small blocks never go to PSRAM by default) and the next malloc returned NULL,
+// which was dereferenced. Captures now go to PSRAM when the board has it, never take the internal
+// heap below a safety reserve (Wi-Fi/BLE/SD/display need it), and stop cleanly at the budget.
+static constexpr size_t RF_RAW_MAX_CODES = 4000;
+static constexpr size_t RF_RAW_INTERNAL_RESERVE = 40 * 1024;
+static size_t rf_raw_budget_bytes() { return psramFound() ? 1024 * 1024 : 48 * 1024; }
+
+static rmt_symbol_word_t *rf_raw_alloc_symbols(size_t count) {
+    const size_t bytes = count * sizeof(rmt_symbol_word_t);
+    void *p = nullptr;
+    if (psramFound()) p = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p == nullptr && heap_caps_get_free_size(MALLOC_CAP_INTERNAL) > bytes + RF_RAW_INTERNAL_RESERVE) {
+        p = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    return (rmt_symbol_word_t *)p;
+}
+
+static bool rf_raw_capture_fits(const RawRecording &recorded, const RawRecordingStatus &status, size_t count) {
+    return recorded.codes.size() < RF_RAW_MAX_CODES &&
+           status.bytesUsed + count * sizeof(rmt_symbol_word_t) <= rf_raw_budget_bytes();
+}
+
+static void rf_raw_record_out_of_memory(RawRecordingStatus &status) {
+    if (status.outOfMemory) return;
+    status.outOfMemory = true;
+    // Keep what was captured so far: it can still be replayed/saved.
+    if (status.recordingStarted) status.recordingFinished = true;
+    Serial.printf(
+        "[RF] raw capture stopped: memory budget reached (%u bytes, free internal %u)\n",
+        (unsigned)status.bytesUsed,
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL)
+    );
+}
+
+void rf_raw_recording_clear(RawRecording &recorded) {
+    for (auto &code : recorded.codes) free(code);
+    recorded.codes.clear();
+    recorded.codeLengths.clear();
+    recorded.gaps.clear();
+    recorded.frequency = 0;
+}
+
 static bool
 record_rmt_rx_done_callback(rmt_channel_t *channel, const rmt_rx_done_event_data_t *edata, void *user_data) {
     BaseType_t high_task_wakeup = pdFALSE;
@@ -87,7 +133,8 @@ static size_t rf_durations_to_rmt_symbols(const std::vector<int> &durations, rmt
     if (durations.empty()) return 0;
 
     size_t symbolCount = (durations.size() + 1) / 2;
-    rmt_symbol_word_t *code = (rmt_symbol_word_t *)malloc(symbolCount * sizeof(rmt_symbol_word_t));
+    if (symbolCount > UINT16_MAX) symbolCount = UINT16_MAX; // codeLengths is uint16_t
+    rmt_symbol_word_t *code = rf_raw_alloc_symbols(symbolCount);
     if (code == nullptr) return 0;
 
     for (size_t i = 0; i < symbolCount; i++) {
@@ -123,11 +170,16 @@ static void rf_raw_record_accept_capture(
     unsigned long receivedTime = millis();
     recorded.codes.push_back(code);
     recorded.codeLengths.push_back(codeLength);
+    status.bytesUsed += codeLength * sizeof(rmt_symbol_word_t);
 
     if (status.lastSignalTime != 0) {
         unsigned long signalDurationMs = signalDuration / RMT_1MS_TICKS;
-        uint16_t gap = (uint16_t)(receivedTime - status.lastSignalTime - signalDurationMs - 5);
-        recorded.gaps.push_back(gap);
+        // Bursts closer than signalDuration+5ms used to underflow the unsigned subtraction and
+        // wrap to a ~65s gap, stalling the replay.
+        long gapMs = (long)(receivedTime - status.lastSignalTime) - (long)signalDurationMs - 5;
+        if (gapMs < 0) gapMs = 0;
+        if (gapMs > UINT16_MAX) gapMs = UINT16_MAX;
+        recorded.gaps.push_back((uint16_t)gapMs);
     } else {
         status.firstSignalTime = receivedTime;
         status.recordingStarted = true;
@@ -236,7 +288,10 @@ void rf_raw_record_create(RawRecording &recorded, bool &returnToMenu) {
     } else status.frequency = bruceConfigPins.rfFreq;
 
     // Something went wrong with scan, probably it was cancelled
-    if (status.frequency < 300) return;
+    if (status.frequency < 300) {
+        deinitRfModule(); // don't leave the CC1101 in RX on the shared SPI bus
+        return;
+    }
     recorded.frequency = status.frequency;
     setMHZ(status.frequency);
 
@@ -260,9 +315,12 @@ void rf_raw_record_create(RawRecording &recorded, bool &returnToMenu) {
 
             std::vector<int> durations;
             if (rx.poll(durations)) {
-                if (durations.size() >= 5) {
+                if (durations.size() >= 5 && !rf_raw_capture_fits(recorded, status, (durations.size() + 1) / 2)) {
+                    rf_raw_record_out_of_memory(status);
+                } else if (durations.size() >= 5) {
                     rmt_symbol_word_t *code = nullptr;
                     size_t codeLength = rf_durations_to_rmt_symbols(durations, &code);
+                    if (codeLength == 0) rf_raw_record_out_of_memory(status);
                     if (codeLength > 0) {
                         unsigned long long signalDuration = 0;
                         for (int d : durations) signalDuration += abs(d);
@@ -299,10 +357,17 @@ void rf_raw_record_create(RawRecording &recorded, bool &returnToMenu) {
 
     rmt_channel_handle_t rx_ch = NULL;
     rx_ch = setup_rf_rx();
-    if (rx_ch == NULL) return;
+    if (rx_ch == NULL) {
+        deinitRfModule();
+        return;
+    }
     ESP_LOGI("RMT_SPECTRUM", "register RX done callback");
     QueueHandle_t receive_queue = xQueueCreate(1, sizeof(rmt_rx_done_event_data_t));
-    assert(receive_queue);
+    if (receive_queue == NULL) {
+        rmt_del_channel(rx_ch);
+        deinitRfModule();
+        return;
+    }
     rmt_rx_event_callbacks_t cbs = {
         .on_recv_done = record_rmt_rx_done_callback,
     };
@@ -328,9 +393,12 @@ void rf_raw_record_create(RawRecording &recorded, bool &returnToMenu) {
         if (rx_size != 0) {
             bool valid_signal = false;
             if (rx_size >= 5) valid_signal = true;
-            if (valid_signal) {         // ignore codes shorter than 5 items
-                rmt_symbol_word_t *code = (rmt_symbol_word_t *)malloc(rx_size * sizeof(rmt_symbol_word_t));
-
+            rmt_symbol_word_t *code = nullptr;
+            if (valid_signal) { // ignore codes shorter than 5 items
+                if (rf_raw_capture_fits(recorded, status, rx_size)) code = rf_raw_alloc_symbols(rx_size);
+                if (code == nullptr) rf_raw_record_out_of_memory(status);
+            }
+            if (code != nullptr) {
                 // Gap calculation
                 unsigned long long signalDuration = 0;
                 for (size_t i = 0; i < rx_size; i++) {
@@ -396,22 +464,15 @@ void rf_raw_record() {
             rf_raw_save(recorded);
         } else if (option == 3) { // Discard
             saved = false;
-            for (auto &code : recorded.codes) free(code);
-            recorded.codes.clear();
-            recorded.codeLengths.clear();
-            recorded.gaps.clear();
-            recorded.frequency = 0;
+            rf_raw_recording_clear(recorded);
             rf_raw_record_create(recorded, returnToMenu);
         }
 
-        if (returnToMenu || check(EscPress)) return;
+        // Leaving through ESC used to return without freeing the captured bursts (leak per capture)
+        if (returnToMenu || check(EscPress)) break;
         option = rf_raw_record_options(saved);
         vTaskDelay(pdMS_TO_TICKS(1));
     }
-    for (auto &code : recorded.codes) free(code);
-    recorded.codes.clear();
-    recorded.codeLengths.clear();
-    recorded.gaps.clear();
-    recorded.frequency = 0;
+    rf_raw_recording_clear(recorded);
     return;
 }

@@ -1,5 +1,5 @@
 #include "save.h"
-bool rf_raw_save(RawRecording recorded) {
+bool rf_raw_save(const RawRecording &recorded) {
     FS *fs = nullptr;
     if (!getFsStorage(fs) || fs == nullptr) {
         displayError("No space left on device", true);
@@ -42,7 +42,7 @@ bool rf_raw_save(RawRecording recorded) {
             // RAW_Data must keep maximun 512 values per line
             // https://github.com/flipperdevices/flipperzero-firmware/blob/dev/documentation/file_formats/SubGhzFileFormats.md#raw-files
             // check after each addition
-            auto &code = recorded.codes[i][j];
+            const auto &code = recorded.codes[i][j];
             if (code.duration0 > 0) {
                 if (code.level0 != 1) file.write((const uint8_t *)"-", 1);
                 len = snprintf(line, sizeof(line), "%d ", code.duration0);

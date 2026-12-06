@@ -595,6 +595,9 @@ void loop() {
         previousMillis = millis(); // ensure that will not dim screen when get back to menu
     }
 #endif
+    // Back at the top-level menu nothing in loopTask uses the radio anymore: idle it and drop its
+    // ownership if an app returned without deinitRfModule(), so serial/WebUI/JS can use it.
+    rfModuleReleaseOwnership();
     tft.fillScreen(bruceConfig.bgColor);
 
 #if defined(ENABLE_RAM_LOGGING)

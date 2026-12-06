@@ -7,6 +7,7 @@
 #include "structs.h"
 
 void rf_raw_record();
+void rf_raw_recording_clear(RawRecording &recorded);
 int rf_raw_record_options();
 
 #endif

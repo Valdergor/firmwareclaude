@@ -206,10 +206,13 @@ void nrf_jammer() {
             }
         }
 
- if (CHECK_NRF_SPI(mode)) {
+        if (CHECK_NRF_SPI(mode)) {
             NRFradio.stopConstCarrier();
+            // Power the PA down too (as the jammer API does): stopConstCarrier() leaves the radio
+            // in standby with the PLL locked, drawing current next to the CC1101 front end.
+            NRFradio.powerDown();
             digitalWrite(bruceConfigPins.NRF24_bus.io0, LOW);
-
+            digitalWrite(bruceConfigPins.NRF24_bus.cs, HIGH); // release the shared SPI bus
         }
         if ((CHECK_NRF_UART(mode)) || (CHECK_NRF_BOTH(mode))) { NRFSerial.println("OFF"); }
 

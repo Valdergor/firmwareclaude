@@ -2,6 +2,7 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "modules/rf/rf_utils.h"
 #include "utils.h"
 #include <globals.h>
 
@@ -39,6 +40,7 @@ void handleSerialCommands(SerialCli &serialCli) {
     if (cmdQueue && rspQueue) {
         if (xQueueReceive(cmdQueue, &packet, 0) == pdTRUE) {
             bool result = serialCli.parse(String(packet.text));
+            rfModuleReleaseOwnership(); // a failed/aborted command must not keep the radio
             xQueueSend(rspQueue, &result, 0);
             Serial.println("COMMAND: " + String(packet.text));
             Serial.printf("[CLI] Result: %s\n", result ? "TRUE" : "FALSE");
@@ -49,6 +51,7 @@ void handleSerialCommands(SerialCli &serialCli) {
     String cmd_str = serialDevice->readStringUntil('\n');
     Serial.println("COMMAND: " + cmd_str);
     serialCli.parse(cmd_str);
+    rfModuleReleaseOwnership();
     serialDevice->print("# "); // prompt
 
     // forced menu redrawn if the command is not "nav" or "option"

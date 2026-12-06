@@ -22,6 +22,8 @@ struct RawRecordingStatus {
     unsigned long firstSignalTime = 0; // Store the time of the latest signal
     unsigned long lastSignalTime = 0;  // Store the time of the latest signal
     unsigned long lastRssiUpdate = 0;
+    size_t bytesUsed = 0;        // heap taken by the captured codes so far
+    bool outOfMemory = false;    // capture stopped because the memory budget was reached
 };
 
 struct FreqFound {

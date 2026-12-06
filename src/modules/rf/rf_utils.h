@@ -22,6 +22,10 @@ extern bool rmtInstalled;
 
 bool initRfModule(String mode = "", float frequency = 0);
 void deinitRfModule();
+// Radio ownership across tasks (UI loop, serial/WebUI commands, JS interpreter): the task that
+// initialised the radio owns it until deinitRfModule(); initRfModule() from another task fails.
+bool rfModuleBusy();             // true when another task currently owns the radio
+void rfModuleReleaseOwnership(); // deinit + release if the calling task still owns the radio
 void initCC1101once(SPIClass *SSPI);
 
 void setMHZ(float frequency);
