@@ -104,7 +104,13 @@ void rf_spectrum() {
 
     rmt_channel_handle_t rx_ch = NULL;
     rx_ch = setup_rf_rx();
-    if (rx_ch == NULL) return;
+    // setup_rf_rx() powers the radio up through initRfModule() before creating the RMT channel, so
+    // a failed channel allocation must still release the module; returning bare left the CC1101
+    // powered and its ownership held, so the next RF mode refused to start.
+    if (rx_ch == NULL) {
+        deinitRfModule();
+        return;
+    }
     ESP_LOGI("RMT_SPECTRUM", "register RX done callback");
     QueueHandle_t receive_queue = xQueueCreate(1, sizeof(rmt_rx_done_event_data_t));
     assert(receive_queue);

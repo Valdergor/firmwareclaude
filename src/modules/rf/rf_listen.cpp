@@ -128,4 +128,9 @@ void rf_listen() {
     }
 
     detachInterrupt(digitalPinToInterrupt(bruceConfigPins.CC1101_bus.io0));
+
+    // The listener powered the CC1101 up via initRfModule("rx") but only detached the GDO0
+    // interrupt on exit, leaving the radio powered and its ownership held, so the next RF mode
+    // refused to start. Release it.
+    deinitRfModule();
 }
