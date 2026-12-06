@@ -294,7 +294,11 @@ bool wifiConnectMenu(wifi_mode_t mode) {
 }
 
 void wifiConnectTask(void *pvParameters) {
-    if (WiFi.isConnected()) return;
+    // A FreeRTOS task function must never return (the kernel aborts): always self-delete.
+    if (WiFi.isConnected()) {
+        vTaskDelete(NULL);
+        return;
+    }
 
     if (FORCE_RADIO_TEARDOWN_ON_SWITCH) {
         stopBLEStack();
@@ -320,7 +324,7 @@ void wifiConnectTask(void *pvParameters) {
     String ssid;
     String pwd;
 
-    for (int i = 0; i < nets; i++) {
+    for (int i = 0; i < nets && !wifiConnected; i++) {
         ssid = WiFi.SSID(i);
         pwd = bruceConfig.getWifiPassword(ssid);
         // An empty password only means "unknown network" for secured APs: known open
@@ -331,7 +335,9 @@ void wifiConnectTask(void *pvParameters) {
         int32_t ch = WiFi.channel(i);
         uint8_t *bssid = WiFi.BSSID(i);
         WiFi.begin(ssid.c_str(), pwd.length() > 0 ? pwd.c_str() : NULL, ch, bssid);
-        for (int i = 0; i < 50; i++) {
+        // The outer loop stops once connected; it used to go on and WiFi.begin() the next known
+        // network, dropping the connection it had just made.
+        for (int t = 0; t < 50; t++) {
             if (WiFi.isConnected()) {
                 wifiConnected = true;
                 wifiIP = WiFi.localIP().toString();

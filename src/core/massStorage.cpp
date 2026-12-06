@@ -1,18 +1,34 @@
 #include "massStorage.h"
 #if defined(SOC_USB_OTG_SUPPORTED)
 #include "core/display.h"
+#include "core/sd_functions.h"
 #include <USB.h>
 bool MassStorage::shouldStop = false;
 int32_t MassStorage::status = -1;
 
 MassStorage::MassStorage() { setup(); }
 
+// Geometry of the exported card, captured once when the session starts. The MSC callbacks run in
+// the TinyUSB task for every transfer and must stay cheap.
+static uint32_t mscSectorSize = 0;
+static uint32_t mscSectorCount = 0;
+
 MassStorage::~MassStorage() {
+    // Without SD card setup() returns before the USB stack was started: nothing to undo.
+    if (!usbStarted) return;
+
     msc.end();
+    mscSectorSize = 0;
+    mscSectorCount = 0;
     USB.~ESPUSB();
 
     // Hack to make USB back to flash mode
     USB.enableDFU();
+
+    // The host wrote raw sectors behind FatFs' back: the mounted volume's cached FAT/directory
+    // state is stale, and using it would corrupt what the host just wrote. Remount from scratch.
+    closeSdCard();
+    setupSdCard();
 }
 
 void MassStorage::setup() {
@@ -27,6 +43,7 @@ void MassStorage::setup() {
     }
 
     beginUsb();
+    usbStarted = true;
 
     delay(500);
     return loop();
@@ -59,6 +76,8 @@ void MassStorage::beginUsb() {
 void MassStorage::setupUsbCallback() {
     uint32_t secSize = SD.sectorSize();
     uint32_t numSectors = SD.numSectors();
+    mscSectorSize = secSize;
+    mscSectorCount = numSectors;
 
     msc.vendorID("ESP32");
     msc.productID("BRUCE");
@@ -84,22 +103,22 @@ void MassStorage::displayMessage(String message) {
     padprintln(message);
 }
 
+static bool mscRangeValid(uint32_t lba, uint32_t bufsize) {
+    if (mscSectorSize == 0) return false; // disk error / session not set up
+    const uint64_t count = bufsize / mscSectorSize;
+    return (uint64_t)lba + count <= mscSectorCount;
+}
+
 int32_t usbWriteCallback(uint32_t lba, uint32_t offset, uint8_t *buffer, uint32_t bufsize) {
-    // Verify freespace
-    uint64_t freeSpace = SD.totalBytes() - SD.usedBytes();
-    if (bufsize > freeSpace) {
-        return -1; // no space available
-    }
+    // Raw sector writes are bounded by the card geometry, not by the filesystem's free space: the
+    // former SD.totalBytes()-SD.usedBytes() check ran a FatFs free-cluster query on every USB
+    // transfer (slow enough to make hosts reset the device) and refused legitimate overwrites of
+    // existing sectors (FAT, directories) once the card looked full, corrupting the volume.
+    if (!mscRangeValid(lba, bufsize)) return -1;
 
-    // Verify sector size
-    const uint32_t secSize = SD.sectorSize();
-    if (secSize == 0) return -1; // disk error
-
-    // Write blocs
-    for (uint32_t x = 0; x < bufsize / secSize; ++x) {
-        uint8_t blkBuffer[secSize];
-        memcpy(blkBuffer, buffer + secSize * x, secSize);
-        if (!SD.writeRAW(blkBuffer, lba + x)) {
+    // Write blocs straight from the USB buffer (no per-sector VLA copy on the TinyUSB task stack)
+    for (uint32_t x = 0; x < bufsize / mscSectorSize; ++x) {
+        if (!SD.writeRAW(buffer + mscSectorSize * x, lba + x)) {
             return -1; // write error
         }
     }
@@ -107,13 +126,11 @@ int32_t usbWriteCallback(uint32_t lba, uint32_t offset, uint8_t *buffer, uint32_
 }
 
 int32_t usbReadCallback(uint32_t lba, uint32_t offset, void *buffer, uint32_t bufsize) {
-    // Verify sector size
-    const uint32_t secSize = SD.sectorSize();
-    if (secSize == 0) return -1; // disk error
+    if (!mscRangeValid(lba, bufsize)) return -1;
 
     // Read blocs
-    for (uint32_t x = 0; x < bufsize / secSize; ++x) {
-        if (!SD.readRAW(reinterpret_cast<uint8_t *>(buffer) + (x * secSize), lba + x)) {
+    for (uint32_t x = 0; x < bufsize / mscSectorSize; ++x) {
+        if (!SD.readRAW(reinterpret_cast<uint8_t *>(buffer) + (x * mscSectorSize), lba + x)) {
             return -1; // read error
         }
     }

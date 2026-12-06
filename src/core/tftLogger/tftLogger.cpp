@@ -47,9 +47,11 @@ void tft_logger::setLogging(bool _log) {
     if (_log) {
         size_t logBytes = sizeof(tftLog) * MAX_LOG_ENTRIES;
         size_t imageBytes = MAX_LOG_IMAGES * MAX_LOG_IMG_PATH;
+        // Logging may be switched on again while it is already on (reopening the WebUI screen,
+        // WebUI + remote serial screen): keep the existing buffers instead of leaking them.
         if (psramFound()) {
-            log = static_cast<tftLog *>(ps_malloc(logBytes));
-            images = static_cast<char (*)[MAX_LOG_IMG_PATH]>(ps_malloc(imageBytes));
+            if (!log) log = static_cast<tftLog *>(ps_malloc(logBytes));
+            if (!images) images = static_cast<char (*)[MAX_LOG_IMG_PATH]>(ps_malloc(imageBytes));
         }
         if (!log) log = static_cast<tftLog *>(malloc(logBytes));
         if (!images) images = static_cast<char (*)[MAX_LOG_IMG_PATH]>(malloc(imageBytes));

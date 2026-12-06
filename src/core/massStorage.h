@@ -34,6 +34,8 @@ public:
 
 private:
     USBMSC msc;
+    // Only tear the USB stack down / remount the card if this session actually exported it.
+    bool usbStarted = false;
 
     /////////////////////////////////////////////////////////////////////////////////////
     // Setup

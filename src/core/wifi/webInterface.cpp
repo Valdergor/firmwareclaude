@@ -42,12 +42,16 @@ String generateToken(int length = 24) {
 **  Turn off the WebUI
 **********************************************************************/
 void stopWebUi() {
-    tft.setLogging(false);
     isWebUIActive = false;
-    server->end();
-    server->~AsyncWebServer();
-    free(server);
-    server = nullptr;
+    // Close the server before freeing the screen log: /getscreen reads that buffer from the
+    // async_tcp task, so freeing it first left a window for a use-after-free.
+    if (server) {
+        server->end();
+        server->~AsyncWebServer();
+        free(server);
+        server = nullptr;
+    }
+    tft.setLogging(false);
     if (mdnsRunning) {
         MDNS.end();
         mdnsRunning = false;
@@ -220,6 +224,11 @@ void createDirRecursive(const String &path, FS fs) {
 **  Function: handleUpload
 ** handles uploads to the filserver
 **********************************************************************/
+// Chunk counter of the current encrypted upload (single-chunk only). Reset at the start of every
+// upload; as a function-local static that was never reset, every encrypted upload after the first
+// one was rejected as "file is too big".
+static int encryptedChunkNo = 0;
+
 void handleUpload(
     AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final
 ) {
@@ -232,25 +241,33 @@ void handleUpload(
             String fullPath = uploadFolder + "/" + relativePath;
             String dirPath = fullPath.substring(0, fullPath.lastIndexOf("/"));
             if (dirPath.length() > 0) { createDirRecursive(dirPath, _webFS); }
-        RETRY:
-            request->_tempFile = _webFS.open(uploadFolder + "/" + filename, "w");
+            encryptedChunkNo = 0;
+            // Bounded retry: this runs in the async_tcp task (no watchdog on it in this build), and
+            // the former endless retry (card removed, full or read-only FS, invalid name) froze the
+            // whole WebUI and every TCP connection for good.
+            for (int attempt = 0; attempt < 3 && !request->_tempFile; attempt++) {
+                request->_tempFile = _webFS.open(uploadFolder + "/" + filename, "w");
+                if (!request->_tempFile) vTaskDelay(pdMS_TO_TICKS(20));
+            }
             if (!request->_tempFile) {
-                // Serial.println("Failed to open file for writing: " + uploadFolder + "/" + filename);
-                goto RETRY;
+                Serial.println("Failed to open file for writing: " + uploadFolder + "/" + filename);
+                return;
             }
         }
 
         if (len) {
             if (request->hasArg("password")) {
                 // encryption requested
-                static int chunck_no = 0;
-                if (chunck_no != 0) {
+                if (encryptedChunkNo != 0) {
                     // TODO: handle multiple chunks
+                    if (request->_tempFile) request->_tempFile.close();
                     request->send(404, "text/html", "file is too big");
                     return;
-                } else chunck_no += 1;
+                } else encryptedChunkNo += 1;
                 String enc_password = request->arg("password");
-                String plaintext = String((char *)data).substring(0, len);
+                // data is not NUL-terminated: build the string from exactly len bytes
+                String plaintext;
+                plaintext.concat(reinterpret_cast<const char *>(data), len);
                 String cyphertxt = encryptString(plaintext, enc_password);
                 if (cyphertxt == "") { return; }
                 if (request->_tempFile)
@@ -556,8 +573,12 @@ void configureWebServer() {
                 int time;
                 if (cmnd.endsWith("0")) time = cmnd.substring(cmnd.lastIndexOf(' ')).toInt();
                 else time = 10;
-                auto tmp = millis() + time;
-                while (tmp > millis()) {
+                // This loop runs inside the async_tcp task, so a long hold stalls every connection
+                // (lwIP events pile up and clients time out); clamp it to a sane key hold.
+                if (time < 0) time = 0;
+                if (time > 2000) time = 2000;
+                const unsigned long navStart = millis();
+                while (millis() - navStart < (unsigned long)time) {
                     AnyKeyPress = true;
                     SerialCmdPress = true;
                     *var = true;
@@ -762,7 +783,11 @@ void startWebUi(bool mode_ap) {
 
         Serial.println("Configuring Webserver ...");
         if (psramFound()) server = (AsyncWebServer *)ps_malloc(sizeof(AsyncWebServer));
-        else server = (AsyncWebServer *)malloc(sizeof(AsyncWebServer));
+        if (!server) server = (AsyncWebServer *)malloc(sizeof(AsyncWebServer));
+        if (!server) {
+            displayError("Not enough memory for WebUI", true);
+            return;
+        }
 
         new (server) AsyncWebServer(default_webserverporthttp);
 

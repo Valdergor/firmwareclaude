@@ -34,6 +34,7 @@ public:
 };
 
 void BLESerialService::setup(NimBLEServer *pServer) {
+    ownerServer = pServer;
     pService = pServer->createService(NUS_SERVICE_UUID);
 
     // App -> Bruce. WRITE and WRITE_NR so the app can use fast writeWithoutResponse.
@@ -56,10 +57,16 @@ void BLESerialService::end() {
     // Drop the characteristics first: BLEDevice::deinit() frees them right after
     // this returns, and other tasks (tft_logger) may still be writing.
     txSubscribed = false;
+    // Detach tx_char under txMutex so a drainTx() already running in another task finishes with
+    // a valid characteristic instead of racing the deinit that follows.
+    if (txMutex) xSemaphoreTake(txMutex, portMAX_DELAY);
     if (rx_char) rx_char->setCallbacks(nullptr);
     if (tx_char) tx_char->setCallbacks(nullptr);
     rx_char = nullptr;
     tx_char = nullptr;
+    ownerServer = nullptr;
+    pService = nullptr;
+    if (txMutex) xSemaphoreGive(txMutex);
 
     delete callbacks;
     callbacks = nullptr;
@@ -151,6 +158,12 @@ size_t BLESerialService::txChunkSize() const {
 // sendPartial is set, so a burst of small prints travels as few large packets.
 void BLESerialService::drainTx(bool sendPartial) {
     const size_t chunk = txChunkSize();
+    if (!stackAlive()) {
+        // Another BLE tool deinitialised NimBLE: tx_char points into the freed GATT table.
+        txBuffer.clear();
+        txPendingSince = 0;
+        return;
+    }
     while (!txBuffer.empty()) {
         size_t n = txBuffer.size();
         if (n < chunk) {

@@ -72,9 +72,15 @@ void BLE_API::update_mtu(uint16_t mtu) {
 void BLE_API::on_disconnect() { serial_service.onDisconnected(); }
 
 void BLE_API::end() {
+    // Route the serial-command / logger output back to USB before the BLE side goes away, so no
+    // task is left printing through the service while it is being torn down.
+    serialDevice = &USBserial;
     battery_service.end();
     serial_service.end();
-    BLEDevice::deinit();
-    serialDevice = &USBserial;
+    // clearAll: a plain deinit() keeps the NimBLEServer with our services and its callbacks, so
+    // every API off/on cycle stacked another Battery + NUS service on the same server (duplicate
+    // GATT entries) and leaked one BLEAPICallback; other BLE tools also inherited that server.
+    NimBLEDevice::deinit(true);
+    pServer = nullptr;
 }
 #endif

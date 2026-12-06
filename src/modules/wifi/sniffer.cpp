@@ -77,6 +77,10 @@ FS *activeFs = &LittleFS;
 SemaphoreHandle_t fileMutex = nullptr;
 QueueHandle_t snifferQueue = nullptr;
 TaskHandle_t snifferWriterHandle = nullptr;
+// Set while the writer task works on an item it already took off the queue, so
+// sniffer_wait_for_flush() does not report "flushed" (and let the caller close the capture files)
+// while the last packet is still being written.
+static volatile bool snifferWriterBusy = false;
 StaticSemaphore_t fileMutexBuffer;
 SemaphoreHandle_t handshakeMutex = nullptr;
 StaticSemaphore_t handshakeMutexBuffer;
@@ -826,10 +830,12 @@ static void snifferWriterTask(void *param) {
     SnifferQueueItem item;
     while (true) {
         if (xQueueReceive(snifferQueue, &item, portMAX_DELAY) == pdTRUE) {
+            snifferWriterBusy = true;
             if (item.saveRaw) { handleRawWrite(item); }
             if (item.saveHandshake) { handleHandshakeWrite(item); }
             if (item.saveDeauth) { handleDeauthWrite(item); }
             releasePacketCopy(item.packet);
+            snifferWriterBusy = false;
         }
     }
 }
@@ -872,7 +878,7 @@ void sniffer_wait_for_flush(uint32_t timeoutMs) {
     if (!snifferQueue) { return; }
     TickType_t start = xTaskGetTickCount();
     TickType_t deadline = pdMS_TO_TICKS(timeoutMs);
-    while (uxQueueMessagesWaiting(snifferQueue) > 0) {
+    while (uxQueueMessagesWaiting(snifferQueue) > 0 || snifferWriterBusy) {
         vTaskDelay(pdMS_TO_TICKS(10));
         if (timeoutMs == 0) { continue; }
         if ((xTaskGetTickCount() - start) > deadline) { break; }
@@ -950,7 +956,8 @@ void sniffer(void *buf, wifi_promiscuous_pkt_type_t type) {
     if (isLittleFS && !littleFsSpaceAvailable) {
         littleFsWasFull = true; // storage triggered exit
         returnToMenu = true;
-        esp_wifi_set_promiscuous(false);
+        // No esp_wifi_* call here: this callback runs in the Wi-Fi task and re-entering the driver
+        // from it can deadlock; the sniffer loop sees returnToMenu and turns promiscuous mode off.
         return;
     }
 
@@ -1000,12 +1007,9 @@ void sniffer(void *buf, wifi_promiscuous_pkt_type_t type) {
     // which would collide different APs into the same handshake pcap.
     copySsidToBuffer(frameInfo.ssid, item.ssid, sizeof(item.ssid));
 
-    BaseType_t taskWoken = pdFALSE;
-    if (xQueueSendFromISR(snifferQueue, &item, &taskWoken) != pdTRUE) {
-        releasePacketCopy(copy);
-    } else if (taskWoken) {
-        portYIELD_FROM_ISR();
-    }
+    // The promiscuous callback runs in the Wi-Fi task, not in an ISR: use the task API (never
+    // blocking), portYIELD_FROM_ISR() from task context only arms a stray switch at the next IRQ.
+    if (xQueueSend(snifferQueue, &item, 0) != pdTRUE) { releasePacketCopy(copy); }
 }
 
 // esp_err_t event_handler(void *ctx, system_event_t *event){ return ESP_OK; }
