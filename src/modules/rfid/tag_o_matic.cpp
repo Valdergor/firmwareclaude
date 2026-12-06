@@ -893,6 +893,12 @@ int TagOMatic::load_file_headless(const String &filename) {
             String uidStr = _rfid->printableUID.uid;
             uidStr.replace(" ", "");
             _rfid->uid.size = uidStr.length() / 2;
+            // Clamp to the uidByte[] capacity (as RFIDInterface::load() already does): a corrupt or
+            // crafted file with an over-long UID line otherwise left uid.size > 10, and later loops
+            // that iterate uidByte up to uid.size (e.g. the BCC below) read past the array.
+            if (_rfid->uid.size > sizeof(_rfid->uid.uidByte)) {
+                _rfid->uid.size = sizeof(_rfid->uid.uidByte);
+            }
             for (int i = 0; i < _rfid->uid.size && i < 10; i++) {
                 _rfid->uid.uidByte[i] = strtoul(uidStr.substring(i * 2, i * 2 + 2).c_str(), NULL, 16);
             }

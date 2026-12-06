@@ -250,6 +250,15 @@ bool readSubFile(FS *fs, const String &filepath, RfCodes &data) {
 
     if (!fs) return false;
 
+    // Start from empty lists. These are global and were only cleared at the end of txSubFile(), so
+    // reading a .sub without transmitting (info view, Esc mid-parse, the protocol-decode path) or
+    // opening a second file appended the new codes onto the previous file's, replaying stale/mixed
+    // codes and growing the vectors across loads.
+    bitList.clear();
+    bitRawList.clear();
+    keyList.clear();
+    rawDataList.clear();
+
     databaseFile = fs->open(filepath, FILE_READ);
 
     if (!databaseFile) {
@@ -488,6 +497,15 @@ void sendRfCommand(struct RfCodes rfcode, bool hideDefaultUI) {
         // alloc buffer for transmittimings
         int *transmittimings =
             (int *)calloc(sizeof(int), buff_size + 1); // should be smaller the data.length()
+        if (transmittimings == nullptr) {
+            // A very large RAW_Data line (oversized or corrupt .sub) can ask for more than the heap
+            // has; the following fill wrote through a null pointer and crashed. Bail cleanly, and
+            // release the radio that was already powered up above.
+            Serial.println("sendRfCommand: out of memory for RAW timings");
+            if (!hideDefaultUI) displayError("RF: out of memory", true);
+            deinitRfModule();
+            return;
+        }
         size_t transmittimings_idx = 0;
 
         // split data into words, convert to int, and store them in transmittimings

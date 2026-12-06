@@ -2413,6 +2413,12 @@ bool drawPNG(FS &fs, const String &filename, int x, int y, bool center) {
 
         if (png->getWidth() > MAX_IMAGE_WIDTH) {
             Serial.println("Image too wide for allocated line buffer size!");
+            // png->open() succeeded, so the input file is held open by the myOpen callback; this
+            // branch skipped png->close() and left it open. Mark the result as failed too, so the
+            // half-written .bin cache (header only, no pixels) below is removed instead of kept and
+            // later read back as a corrupt image.
+            png->close();
+            rc = PNG_TOO_BIG;
         } else {
             rc = png->decode(NULL, 0);
             png->close();

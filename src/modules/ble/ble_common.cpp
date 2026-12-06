@@ -161,6 +161,11 @@ bool ble_scan_setup() {
     pBLEScan->setInterval(SCAN_INT);
     pBLEScan->setWindow(SCAN_WINDOW);
     pBLEScan->setDuplicateFilter(false);
+    // Bound the internal results vector. NimBLE's default (0xFF) disables its own cap, so in a
+    // crowded RF environment it allocates a NimBLEAdvertisedDevice for every distinct address seen
+    // over the whole scan window, growing the heap without limit. The UI only ever shows
+    // MAX_DISPLAY_DEVICES, so storing more is pure waste.
+    pBLEScan->setMaxResults(MAX_DISPLAY_DEVICES);
 
     esp_read_mac(sta_mac, ESP_MAC_BT);
 
@@ -230,6 +235,16 @@ void ble_scan() {
     } catch (...) {
         displayError("BLE scan error");
         pBLEScan->clearResults();
+        pBLEScan->stop();
+        // The normal path below tears the stack down when this scan brought it up; the early
+        // return here used to skip that, leaking the whole NimBLE stack on a scan exception.
+        if (!bleWasActiveBefore) {
+#if !defined(LITE_VERSION)
+            if (!BLEStateManager::isBLEActive()) { stopBLEStack(); }
+#else
+            stopBLEStack();
+#endif
+        }
         return;
     }
 
