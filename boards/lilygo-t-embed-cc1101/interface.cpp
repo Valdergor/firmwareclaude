@@ -261,6 +261,36 @@ void powerDownCC1101() {
     ELECHOUSE_cc1101.goSleep();
 }
 
+#ifdef T_EMBED_1101
+/*********************************************************************
+** Function: goToDeepSleep
+** Overrides the generic (weak) version used by Config > Deep Sleep: that one only arms ext0 and
+** sleeps, leaving the CC1101 / PN532 running, the power switch and backlight pins floating and the
+** wake line unpulled (spurious immediate wake). Same sequence as the long-press sleep below.
+**********************************************************************/
+void goToDeepSleep() {
+    tft.fillScreen(bruceConfig.bgColor);
+    // ext0 fires on a LOW level: sleeping while the button is still held wakes right away.
+    uint32_t releaseWait = millis();
+    while (digitalRead(BK_BTN) == BTN_ACT && millis() - releaseWait < 3000) delay(10);
+    delay(200);
+    powerDownNFC();
+    powerDownCC1101();
+    tft.sleep(true);
+    hal_bright_set(TFT_BL, 0);
+    ledcDetach(TFT_BL);
+    pinMode(TFT_BL, OUTPUT);
+    digitalWrite(TFT_BL, LOW);
+    gpio_hold_en((gpio_num_t)TFT_BL);
+    digitalWrite(PIN_POWER_ON, LOW);
+    gpio_hold_en((gpio_num_t)PIN_POWER_ON);
+    esp_sleep_enable_ext0_wakeup(GPIO_NUM_6, LOW);
+    rtc_gpio_pullup_en(GPIO_NUM_6);
+    rtc_gpio_pulldown_dis(GPIO_NUM_6);
+    esp_deep_sleep_start();
+}
+#endif
+
 /*********************************************************************
 ** Function: checkReboot
 ** location: mykeyboard.cpp

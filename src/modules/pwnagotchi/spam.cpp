@@ -141,15 +141,16 @@ void beacon_task(void *pvParameters) {
         if (dos_pwnd) {
             // Send PWND beacons
             for (int ch = 0; ch < num_channels; ++ch) {
-                if (stop_beacon) { break; }
+                if (stop_beacon || !spamRunning) { break; }
                 send_pwnagotchi_beacon(channels[ch], pwnd_faces[0], pwnd_names[0]);
                 vTaskDelay(200 / portTICK_PERIOD_MS); // Wait 200 ms
             }
         } else {
             // Send regular beacons
             for (int i = 0; i < num_faces; ++i) {
+                if (!spamRunning) { break; } // exit within one beacon period, not after the whole list
                 for (int ch = 0; ch < num_channels; ++ch) {
-                    if (stop_beacon) { break; }
+                    if (stop_beacon || !spamRunning) { break; }
                     send_pwnagotchi_beacon(channels[ch], faces[i], names[i % num_names]);
                     vTaskDelay(200 / portTICK_PERIOD_MS); // Wait 200 ms
                 }

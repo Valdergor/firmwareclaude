@@ -326,14 +326,37 @@ void BruceConfigPins::toJson(JsonObject obj) const {
     root["buzzer"] = buzzer;
 }
 
-void BruceConfigPins::loadFile(JsonDocument &jsonDoc, bool checkFS) {
-    FS *fs;
-    if (checkFS) {
-        if (!getFsStorage(fs)) return;
-    } else {
-        if (checkLittleFsSize()) fs = &LittleFS;
-        else return;
+// Write the pins JSON through a temp file + rename: opening the real file with FILE_WRITE
+// truncated it first, so a full LittleFS (or power loss) left a partial/empty pins config.
+static bool writePinsJsonAtomic(FS *fs, const char *path, JsonDocument &jsonDoc) {
+    String tmpPath = String(path) + ".tmp";
+    File file = fs->open(tmpPath, FILE_WRITE);
+    if (!file) {
+        log_e("Failed to open config file");
+        return false;
     }
+    size_t expected = measureJsonPretty(jsonDoc);
+    size_t written = serializeJsonPretty(jsonDoc, file);
+    file.close();
+    if (written < 5 || written != expected) {
+        log_e("Failed to write config file (%u/%u bytes)", (unsigned)written, (unsigned)expected);
+        fs->remove(tmpPath);
+        return false;
+    }
+    fs->remove(path);
+    if (!fs->rename(tmpPath, path)) {
+        log_e("Failed to commit config file");
+        fs->remove(tmpPath);
+        return false;
+    }
+    log_i("config file written successfully");
+    return true;
+}
+
+void BruceConfigPins::loadFile(JsonDocument &jsonDoc, bool checkFS) {
+    // Reading needs no free space: the old getFsStorage()/checkLittleFsSize() gate made a full
+    // LittleFS look like "no config", and saveFile() then recreated (overwrote) it from scratch.
+    FS *fs = (checkFS && sdcardMounted) ? (FS *)&SD : (FS *)&LittleFS;
 
     if (!fs->exists(filepath)) return createFile();
 
@@ -345,6 +368,7 @@ void BruceConfigPins::loadFile(JsonDocument &jsonDoc, bool checkFS) {
     }
 
     if (deserializeJson(jsonDoc, file)) {
+        file.close();
         log_e("Failed to read config pins file, using default configuration");
         return;
     }
@@ -366,21 +390,10 @@ void BruceConfigPins::createFile() {
     toJson(jsonDoc.to<JsonObject>());
     serializeJsonPretty(jsonDoc, Serial);
 
-    // Open file for writing
     FS *fs = &LittleFS;
-    File file = fs->open(filepath, FILE_WRITE);
-    if (!file) {
-        log_e("Failed to open config file");
-        file.close();
-        return;
-    };
-
-    // Serialize JSON to file
-    if (serializeJsonPretty(jsonDoc, file) < 5) log_e("Failed to write config file");
-    else log_i("config file written successfully");
-
-    file.close();
+    bool ok = writePinsJsonAtomic(fs, filepath, jsonDoc);
     jsonDoc.clear();
+    if (!ok) return;
 
     // don't try to mount SD Card if not previously mounted
     if (sdcardMounted) copyToFs(LittleFS, SD, filepath, false);
@@ -395,20 +408,10 @@ void BruceConfigPins::saveFile() {
     jsonDoc.remove(getMacAddress());
     toJson(jsonDoc.as<JsonObject>());
 
-    // Open file for writing
     FS *fs = &LittleFS;
-    File file = fs->open(filepath, FILE_WRITE);
-    if (!file) {
-        log_e("Failed to open config file");
-        return;
-    };
-
-    // Serialize JSON to file
-    if (serializeJsonPretty(jsonDoc, file) < 5) log_e("Failed to write config file");
-    else log_i("config file written successfully");
-
-    file.close();
+    bool ok = writePinsJsonAtomic(fs, filepath, jsonDoc);
     jsonDoc.clear();
+    if (!ok) return;
     // don't try to mount SD Card if not previously mounted
     if (sdcardMounted) copyToFs(LittleFS, SD, filepath, false);
 }

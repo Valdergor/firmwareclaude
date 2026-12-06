@@ -3,6 +3,8 @@
 #include "sd_functions.h"
 #include <algorithm>
 
+extern bool sdcardMounted; // globals.h (not included here)
+
 JsonDocument BruceConfig::toJson() const {
     JsonDocument jsonDoc;
     JsonObject setting = jsonDoc.to<JsonObject>();
@@ -90,13 +92,11 @@ JsonDocument BruceConfig::toJson() const {
 void BruceConfig::fromFile(bool checkFS) {
     FS *fs;
     if (checkFS) {
-        if (!getFsStorage(fs)) {
-            log_i("Fail getting filesystem for config");
-            return;
-        }
+        fs = sdcardMounted ? (FS *)&SD : (FS *)&LittleFS;
     } else {
-        if (checkLittleFsSize()) fs = &LittleFS;
-        else return;
+        // Reading needs no free space. Gating it on checkLittleFsSize() booted a full LittleFS
+        // on defaults, and the next saveFile() then replaced the user's settings with them.
+        fs = &LittleFS;
     }
 
     if (!fs->exists(filepath)) {
@@ -472,11 +472,13 @@ void BruceConfig::saveFile() {
         return;
     }
 
+    size_t expected = measureJsonPretty(jsonDoc);
     size_t written = serializeJsonPretty(jsonDoc, file);
     file.flush();
     file.close();
 
-    if (written < 5) {
+    // A full LittleFS accepts only part of the document: never commit a truncated config.
+    if (written < 5 || written != expected) {
         log_e("Failed to write config file");
         fs->remove(tmpPath); // leave the previous good config untouched
         return;

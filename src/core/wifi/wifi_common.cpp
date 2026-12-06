@@ -163,6 +163,23 @@ void wifiDisconnect() {
     if (mode != WIFI_MODE_NULL) {
         WiFi.mode(WIFI_OFF);
         vTaskDelay(10 / portTICK_PERIOD_MS);
+    } else {
+        // Arduino sees Wi-Fi off, but a raw-IDF feature (pwngrid/pwnagotchi, PwnGrid spam...)
+        // may have left the driver initialised and started behind its back, possibly still in
+        // promiscuous mode. Arduino would then never (re)start it and STA connects fail until
+        // reboot. Adopt it through Arduino and turn it off so both views agree again.
+        wifi_mode_t rawMode;
+        if (esp_wifi_get_mode(&rawMode) == ESP_OK) {
+            esp_wifi_set_promiscuous(false);
+            esp_wifi_set_promiscuous_rx_cb(nullptr);
+            if (WiFi.mode(WIFI_AP)) {
+                WiFi.mode(WIFI_OFF);
+            } else {
+                esp_wifi_stop();
+                esp_wifi_deinit();
+            }
+            vTaskDelay(10 / portTICK_PERIOD_MS);
+        }
     }
 #endif
 

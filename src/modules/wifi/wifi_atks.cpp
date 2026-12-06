@@ -638,7 +638,10 @@ void capture_handshake(const String &tssid, const String &mac, uint8_t channel) 
 
     esp_wifi_set_promiscuous(false);
     esp_wifi_set_promiscuous_rx_cb(NULL);
-    esp_wifi_stop();
+    // Go through Arduino's WIFI_OFF path (stop + deinit) instead of a bare esp_wifi_stop():
+    // the latter leaves Arduino's "started" flag set, so the next WiFi.mode(STA) skips
+    // esp_wifi_start() and WiFi.begin() fails until reboot.
+    wifiDisconnect();
     delay(100);
     returnToMenu = true;
 }
