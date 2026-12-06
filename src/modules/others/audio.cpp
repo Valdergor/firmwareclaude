@@ -38,6 +38,10 @@ struct AudioPlayerState {
     AudioGenerator *generator;
     AudioFileSource *source;
     AudioOutputI2S *output;
+    // When the active source is an AudioFileSourceID3 wrapper (MP3), this holds the underlying
+    // file source it wraps. The wrapper's destructor does not delete it, so without tracking it
+    // separately the inner source leaked on every MP3 play/stop.
+    AudioFileSource *rawSource;
 
     // State management
     PlaybackState state;
@@ -63,7 +67,7 @@ struct AudioPlayerState {
     SemaphoreHandle_t mutex;
 
     AudioPlayerState()
-        : generator(nullptr), source(nullptr), output(nullptr), state(PLAYBACK_IDLE), mode(PLAYBACK_BLOCKING),
+        : generator(nullptr), source(nullptr), output(nullptr), rawSource(nullptr), state(PLAYBACK_IDLE), mode(PLAYBACK_BLOCKING),
           currentFile(""), stopRequested(false), pauseRequested(false), volumeChanged(false), newVolume(0),
           currentGain(1.0f), startTime(0), pausedTime(0), totalPausedDuration(0), taskHandle(nullptr),
           mutex(nullptr) {
@@ -99,6 +103,10 @@ struct AudioPlayerState {
             source->close();
             delete source;
             source = nullptr;
+        }
+        if (rawSource) { // inner file source behind an ID3 wrapper (MP3); wrapper dtor leaves it
+            delete rawSource;
+            rawSource = nullptr;
         }
         if (output) {
             output->stop();
@@ -409,7 +417,8 @@ void setAudioPlaybackVolume(uint8_t volume) {
 
 // ===== HELPER: Start async playback task =====
 static bool startAsyncPlayback(
-    AudioGenerator *generator, AudioFileSource *source, AudioOutputI2S *output, const String &filename
+    AudioGenerator *generator, AudioFileSource *source, AudioOutputI2S *output, const String &filename,
+    AudioFileSource *rawSource = nullptr
 ) {
     initAudioPlayer();
 
@@ -417,6 +426,7 @@ static bool startAsyncPlayback(
         Serial.println("ERROR: Could not acquire lock for async playback");
         delete generator;
         delete source;
+        if (rawSource && rawSource != source) delete rawSource;
         delete output;
         _setup_codec_speaker(false);
         return false;
@@ -425,6 +435,7 @@ static bool startAsyncPlayback(
     // Set up state
     g_audioPlayer->generator = generator;
     g_audioPlayer->source = source;
+    g_audioPlayer->rawSource = (rawSource != source) ? rawSource : nullptr;
     g_audioPlayer->output = output;
     g_audioPlayer->state = PLAYBACK_PLAYING;
     g_audioPlayer->mode = PLAYBACK_ASYNC;
@@ -496,6 +507,9 @@ bool playAudioFile(FS *fs, String filepath, PlaybackMode mode) {
     }
 
     AudioGenerator *generator = NULL;
+    // Keep a handle on the real file source: for MP3 `source` becomes an AudioFileSourceID3 that
+    // wraps it, and that wrapper's destructor does not free what it wraps.
+    AudioFileSource *rawSource = source;
 
     filepath.toLowerCase();
     if (filepath.endsWith(".txt") || filepath.endsWith(".rtttl")) generator = new AudioGeneratorRTTTL();
@@ -511,7 +525,7 @@ bool playAudioFile(FS *fs, String filepath, PlaybackMode mode) {
 
     if (!generator) {
         Serial.println("ERROR: Unsupported audio format");
-        delete source;
+        delete source; // rawSource == source here (no wrapper was created)
         delete audioout;
         _setup_codec_speaker(false);
         return false;
@@ -521,6 +535,7 @@ bool playAudioFile(FS *fs, String filepath, PlaybackMode mode) {
         Serial.println("ERROR: Failed to begin audio playback");
         delete generator;
         delete source;
+        if (rawSource != source) delete rawSource; // also free the source behind an ID3 wrapper
         delete audioout;
         _setup_codec_speaker(false);
         return false;
@@ -541,6 +556,7 @@ bool playAudioFile(FS *fs, String filepath, PlaybackMode mode) {
 
         delete generator;
         delete source;
+        if (rawSource != source) delete rawSource; // free the file source behind an ID3 wrapper
         delete audioout;
 
         _setup_codec_speaker(false);
@@ -549,7 +565,7 @@ bool playAudioFile(FS *fs, String filepath, PlaybackMode mode) {
 
     // === ASYNC MODE ===
     Serial.println("Start audio (async)");
-    return startAsyncPlayback(generator, source, audioout, filepath);
+    return startAsyncPlayback(generator, source, audioout, filepath, rawSource);
 }
 
 bool playAudioRTTTLString(String song, PlaybackMode mode) {

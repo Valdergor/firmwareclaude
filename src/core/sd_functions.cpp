@@ -228,6 +228,7 @@ bool copyToFs(FS from, FS to, String path, bool draw) {
     File dest = to.open(path, FILE_WRITE);
     if (!dest) {
         Serial.println("Fail creating destination file");
+        source.close(); // was leaked here: the source handle stayed open on this error path
         return false;
     }
     size_t bytesRead;
@@ -236,12 +237,21 @@ bool copyToFs(FS from, FS to, String path, bool draw) {
 
     if (&to == &LittleFS && (LittleFS.totalBytes() - LittleFS.usedBytes()) < tot) {
         displayError("Not enought space", true);
+        source.close(); // both handles were leaked on the out-of-space path
+        dest.close();
         return false;
     }
     const int bufSize = 1024;
     // heap-allocated (not stack) to keep this buffer off the task stack; freed before
     // every return below
     uint8_t *buff = (uint8_t *)malloc(bufSize);
+    if (!buff) {
+        // Writing through a null buffer crashed; close both handles and fail cleanly instead.
+        Serial.println("copyToFs: out of memory for copy buffer");
+        source.close();
+        dest.close();
+        return false;
+    }
     // tft.drawRect(5,tftHeight-12, (tftWidth-10), 9, bruceConfig.priColor);
     while ((bytesRead = source.read(buff, bufSize)) > 0) {
         if (dest.write(buff, bytesRead) != bytesRead) {
@@ -272,10 +282,16 @@ bool copyToFs(FS from, FS to, String path, bool draw) {
     else {
         displayError("Fail Copying File", true);
         free(buff);
+        source.close();
+        dest.close();
         return false;
     }
 
     free(buff);
+    // The success path never closed the two handles, so every copy (config save calls this on each
+    // write) leaked a source and a destination descriptor until the FS ran out of open files.
+    source.close();
+    dest.close();
     return result;
 }
 
